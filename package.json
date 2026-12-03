@@ -2,12 +2,12 @@
   "name": "vault-money-tracker",
   "version": "1.0.0",
   "private": true,
-  "description": "High-precision personal money management and daily spending tracker",
+  "description": "Personal money management and daily spending tracker",
   "scripts": {
-    "dev": "vite",
-    "serve": "npx serve ."
-  },
-  "devDependencies": {
-    "vite": "^5.4.0"
+    "dev": "node scripts/serve.cjs",
+    "build": "node scripts/build.cjs",
+    "serve": "node scripts/serve.cjs source",
+    "preview": "node scripts/serve.cjs dist",
+    "test": "node --test"
   }
 }

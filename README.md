@@ -1,25 +1,29 @@
-# Vault — Apple-Designed Personal Money & Spending Tracker
+# Vault
 
-A minimal, high-precision personal finance engine and daily spending tracker built with Apple Human Interface Guidelines, IndexedDB durable storage, and PWA capabilities.
+Vault tracks spending, income, and available funds in your browser. Entries and settings live in IndexedDB. You can export transactions to CSV and export or restore a JSON backup.
 
-## Features
+## Run locally
 
-- **Apple Human Interface Design**: OLED pitch-black aesthetic, translucent frosted glass materials (`backdrop-filter: blur(25px)`), native SF typography, and tactile active-press animations.
-- **Daily Spending Logger**: Quick-entry bottom sheet drawer with smart category chips, quick tag presets, and note descriptions.
-- **Real-Time Balance Calibration**: Set your exact available liquid funds anytime. Vault dynamically tracks: `Current Funds = Baseline + Inflows - Expenses`.
-- **Durable IndexedDB Engine**: Stores transactions, baseline adjustments, and preferences directly in browser IndexedDB with `navigator.storage.persist()` to prevent eviction.
-- **PWA & Daily Reminders**: Installable as a standalone app on iOS and Android with background service worker caching and daily spending notification reminders.
-- **Data Export & Analytics**: Full JSON backup and CSV transaction export ready for Excel, Apple Numbers, and custom analytics pipelines.
+Use Node.js 20 or later. There are no npm dependencies to install.
 
-## Tech Stack
+- `npm run dev` serves the source at `http://localhost:5173`.
+- `npm run serve` serves the source at `http://localhost:3000`.
+- `npm run build` writes the deployable files to `dist/`.
+- `npm run preview` serves the build at `http://localhost:4173`.
+- `npm test` runs the automated tests.
 
-- Semantic HTML5 & CSS3 custom properties
-- Modern ES6+ JavaScript
-- IndexedDB (`VaultDB`)
-- Chart.js (custom dark theme)
-- Service Worker & Web Notifications API
-- PWA Web App Manifest
+Pass `-- --port 5173 --host 127.0.0.1` to choose a different listener. Keep the same scheme, hostname, and port as your previous Vault session to reopen its data. For example, `localhost:5173` and `127.0.0.1:5173` use separate storage. Export from the old origin and restore at the new one to move data.
 
-## License
+## Install and use offline
 
-MIT
+Deploy the contents of `dist/` to an HTTPS static site. Open Vault once while online and let the service worker finish caching the app. After that, Vault can reopen offline with the same browser profile. Localhost also supports service workers for development.
+
+On iPhone or iPad, use Share and Add to Home Screen in Safari. In Chromium-based browsers that offer installation, use the browser's Install app option. If the browser clears site data, restore Vault from a JSON backup.
+
+Deploy a freshly built `dist/` whenever you make changes. The build hashes the app assets into the service worker version so existing installs can pick up updates when they reconnect.
+
+## Reminders
+
+Vault checks your reminder times while the app is running. Enable browser notifications for system alerts where supported. Closing or suspending the app stops delivery.
+
+Icon geometry comes from Lucide. See [the license notices](LICENSE-lucide.txt).

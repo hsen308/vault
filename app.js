@@ -8,27 +8,24 @@
 // ============================================================================
 const DB_NAME = 'VaultDB';
 const DB_VERSION = 1;
-const LBP_RATE = 89000; // Standard Lebanese market rate: 1 USD = 89,000 LBP (89k)
+const LBP_RATE = 89000; // Fixed conversion used for entry and display.
 
 const CATEGORIES = [
-  { id: 'Food & Dining', name: 'Food & Dining', icon: 'utensils', color: '#ff453a' },
-  { id: 'Groceries', name: 'Groceries', icon: 'shopping-cart', color: '#ff9f0a' },
-  { id: 'Transport & Fuel', name: 'Transport & Fuel', icon: 'fuel', color: '#64d2ff' },
-  { id: 'Shopping', name: 'Shopping & Gear', icon: 'shopping-bag', color: '#bf5af2' },
-  { id: 'Bills & Utilities', name: 'Bills & Utilities', icon: 'zap', color: '#0a84ff' },
-  { id: 'Entertainment', name: 'Entertainment', icon: 'film', color: '#ff375f' },
-  { id: 'Health & Gym', name: 'Health & Gym', icon: 'dumbbell', color: '#30d158' },
-  { id: 'Work & Tools', name: 'Work & Tools', icon: 'laptop', color: '#ffd60a' },
-  { id: 'Travel & Trips', name: 'Travel & Trips', icon: 'plane', color: '#5e5ce6' },
-  { id: 'Other', name: 'Other / Misc', icon: 'layers', color: '#8e8e93' }
+  { id: 'Food & Dining', name: 'Food & Dining', icon: 'utensils', color: '#82b4ff' },
+  { id: 'Groceries', name: 'Groceries', icon: 'shopping-cart', color: '#dedede' },
+  { id: 'Transport & Fuel', name: 'Transport & Fuel', icon: 'fuel', color: '#5288d7' },
+  { id: 'Shopping', name: 'Shopping & Gear', icon: 'shopping-bag', color: '#ababab' },
+  { id: 'Bills & Utilities', name: 'Bills & Utilities', icon: 'zap', color: '#bad4ff' },
+  { id: 'Entertainment', name: 'Entertainment', icon: 'film', color: '#777777' },
+  { id: 'Health & Gym', name: 'Health & Gym', icon: 'dumbbell', color: '#3a6bb2' },
+  { id: 'Work & Tools', name: 'Work & Tools', icon: 'laptop', color: '#f4f4f4' },
+  { id: 'Travel & Trips', name: 'Travel & Trips', icon: 'plane', color: '#95a9c5' },
+  { id: 'Other', name: 'Other / Misc', icon: 'layers', color: '#a6a6a6' }
 ];
 
 const CURRENCIES = {
   USD: { symbol: '$', code: 'USD' },
-  LBP: { symbol: 'L.L ', code: 'LBP' },
-  EUR: { symbol: '€', code: 'EUR' },
-  GBP: { symbol: '£', code: 'GBP' },
-  AED: { symbol: 'AED ', code: 'AED' }
+  LBP: { symbol: 'L.L ', code: 'LBP' }
 };
 
 // ============================================================================
@@ -39,6 +36,7 @@ let state = {
   baseBalance: 0.00,
   dailyBudget: 50.00,
   activeTab: 'dashboard',
+  historyPeriod: null,
   chartRange: 'month',
   reminderEnabled: false,
   reminderTime: '13:00', // 1st Notification: Midday check-in (1:00 PM)
@@ -64,6 +62,21 @@ let paymentChart = null;
 // ============================================================================
 // INDEXEDDB ENGINE — DURABLE STORAGE FOR REAL ANALYTICS
 // ============================================================================
+const VAULT_STORES = ['transactions', 'balances', 'settings'];
+const DEFAULT_PREFERENCES = {
+  key: 'preferences',
+  currency: 'USD',
+  baseBalance: 0,
+  dailyBudget: 50,
+  reminderEnabled: false,
+  reminderTime: '13:00',
+  reminderTime2: '20:30'
+};
+const pendingVaultActions = new Set();
+let vaultChannel = null;
+let vaultSnapshotRequested = 0;
+let vaultSnapshotApplied = 0;
+
 function initIndexedDB() {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
@@ -91,134 +104,182 @@ function initIndexedDB() {
       }
     };
 
-    request.onsuccess = async (e) => {
+    request.onsuccess = (e) => {
       db = e.target.result;
-      // Request persistent storage from browser so OS never evicts it under pressure
-      if (navigator.storage && navigator.storage.persist) {
-        try {
-          const isPersisted = await navigator.storage.persist();
-          const statusEl = document.getElementById('storageStatusText');
-          if (statusEl) {
-            statusEl.textContent = isPersisted ? 'Status: Durable & Persistent' : 'Status: IndexedDB Active';
-          }
-        } catch (err) {}
-      }
+      db.onversionchange = () => {
+        db.close();
+        db = null;
+        updateStorageStatus('Reload Vault to reconnect to storage.');
+      };
       resolve(db);
     };
 
-    request.onerror = (e) => {
-      console.error('IndexedDB open error:', e);
-      reject(e);
+    request.onblocked = () => updateStorageStatus('Close other Vault tabs to open storage.');
+    request.onerror = () => reject(request.error);
+  });
+}
+
+function updateStorageStatus(message) {
+  const status = document.getElementById('storageStatusText');
+  if (status) status.textContent = message;
+}
+
+async function checkStoragePersistence() {
+  updateStorageStatus('Local storage active');
+  try {
+    if (await navigator.storage?.persist?.() && db) updateStorageStatus('Persistent local storage');
+  } catch (error) {
+    console.warn('Persistent storage was unavailable:', error);
+  }
+}
+
+function readPreferences(value) {
+  const settings = { ...DEFAULT_PREFERENCES };
+  settings.currency = value?.currency === 'LBP' ? 'LBP' : 'USD';
+  const baseBalance = Number(value?.baseBalance);
+  const dailyBudget = Number(value?.dailyBudget);
+  if (supportedAmount(baseBalance)) settings.baseBalance = baseBalance;
+  if (supportedAmount(dailyBudget) && dailyBudget > 0) settings.dailyBudget = dailyBudget;
+  settings.reminderEnabled = Boolean(value?.reminderEnabled);
+  if (isBackupTime(value?.reminderTime)) settings.reminderTime = value.reminderTime;
+  if (isBackupTime(value?.reminderTime2)) settings.reminderTime2 = value.reminderTime2;
+  else if (settings.reminderTime === '20:30') settings.reminderTime = '13:00';
+  return settings;
+}
+
+function idbTransaction(stores, mode, queueRequests) {
+  return new Promise((resolve, reject) => {
+    if (!db) throw new Error('Vault storage is unavailable. Reload Vault and try again.');
+    const tx = db.transaction(stores, mode);
+    let result;
+    let failure;
+    const abort = error => {
+      failure = error;
+      tx.abort();
     };
+    tx.oncomplete = () => resolve(result);
+    tx.onabort = () => reject(failure || tx.error || new Error('The storage transaction was interrupted.'));
+    const finish = value => { result = value; };
+    try {
+      queueRequests(tx, finish, abort);
+    } catch (error) {
+      abort(error);
+    }
+  });
+}
+
+function readRequests(requests, useResults, abort) {
+  const results = [];
+  let remaining = requests.length;
+  requests.forEach((request, index) => {
+    request.onsuccess = () => {
+      results[index] = request.result;
+      remaining -= 1;
+      if (remaining === 0) {
+        try {
+          useResults(...results);
+        } catch (error) {
+          abort(error);
+        }
+      }
+    };
+  });
+}
+
+function readVaultSnapshot() {
+  return idbTransaction(VAULT_STORES, 'readonly', (tx, finish, abort) => {
+    readRequests([
+      tx.objectStore('settings').get('preferences'),
+      tx.objectStore('transactions').getAll(),
+      tx.objectStore('balances').getAll()
+    ], (settings, transactions, balances) => {
+      finish({ settings: readPreferences(settings), transactions, balances });
+    }, abort);
   });
 }
 
 async function loadDataFromIndexedDB() {
-  if (!db) return;
-
-  // Load Settings
-  const settings = await idbGet('settings', 'preferences');
-  if (settings) {
-    state.currency = settings.currency || 'USD';
-    state.baseBalance = Number(settings.baseBalance) || 0;
-    state.dailyBudget = Number(settings.dailyBudget) || 50;
-    state.reminderEnabled = !!settings.reminderEnabled;
-    state.reminderTime = settings.reminderTime || '13:00';
-    state.reminderTime2 = settings.reminderTime2 || '20:30';
-    // Backwards compatibility migration
-    if (!settings.reminderTime2 && state.reminderTime === '20:30') {
-      state.reminderTime = '13:00';
-      state.reminderTime2 = '20:30';
-    }
-  }
-
-  // Load Transactions
-  state.transactions = await idbGetAll('transactions') || [];
-  // Sort chronologically by date descending, then timestamp
+  const request = ++vaultSnapshotRequested;
+  const { settings, transactions, balances } = await readVaultSnapshot();
+  if (request < vaultSnapshotApplied) return;
+  vaultSnapshotApplied = request;
+  const { key, ...preferences } = settings;
+  Object.assign(state, preferences, { transactions, adjustments: balances });
   sortTransactions();
-
-  // Load Balances / Adjustments
-  state.adjustments = await idbGetAll('balances') || [];
   state.adjustments.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
 }
 
-function idbPut(storeName, data) {
-  return new Promise((resolve, reject) => {
-    if (!db) return resolve();
-    const tx = db.transaction(storeName, 'readwrite');
-    const store = tx.objectStore(storeName);
-    const req = store.put(data);
-    req.onsuccess = () => resolve();
-    req.onerror = () => reject(req.error);
-  });
+function reportVaultError(message, error) {
+  console.error(message, error);
+  alert(message);
 }
 
-function idbDelete(storeName, key) {
-  return new Promise((resolve, reject) => {
-    if (!db) return resolve();
-    const tx = db.transaction(storeName, 'readwrite');
-    const store = tx.objectStore(storeName);
-    const req = store.delete(key);
-    req.onsuccess = () => resolve();
-    req.onerror = () => reject(req.error);
-  });
+async function refreshVault() {
+  try {
+    await loadDataFromIndexedDB();
+    renderAll();
+    checkNotificationStatus();
+  } catch (error) {
+    console.error('Could not refresh Vault data:', error);
+    updateStorageStatus('Could not refresh local storage. Reload Vault to retry.');
+  }
 }
 
-function idbGet(storeName, key) {
-  return new Promise((resolve, reject) => {
-    if (!db) return resolve(null);
-    const tx = db.transaction(storeName, 'readonly');
-    const store = tx.objectStore(storeName);
-    const req = store.get(key);
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
+async function commitVaultChange(operation, failureMessage, action) {
+  if (action && pendingVaultActions.has(action)) return false;
+  if (action) pendingVaultActions.add(action);
+  try {
+    await operation();
+  } catch (error) {
+    pendingVaultActions.delete(action);
+    reportVaultError(error.name === 'TransactionConflict' ? error.message : failureMessage, error);
+    await refreshVault();
+    return false;
+  }
+
+  try {
+    vaultChannel?.postMessage('changed');
+  } catch (error) {
+    console.warn('Could not notify other Vault tabs:', error);
+  }
+  await refreshVault();
+  pendingVaultActions.delete(action);
+  return true;
 }
 
-function idbGetAll(storeName) {
-  return new Promise((resolve, reject) => {
-    if (!db) return resolve([]);
-    const tx = db.transaction(storeName, 'readonly');
-    const store = tx.objectStore(storeName);
-    const req = store.getAll();
-    req.onsuccess = () => resolve(req.result || []);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-async function saveSettings() {
-  await idbPut('settings', {
-    key: 'preferences',
-    currency: state.currency,
-    baseBalance: state.baseBalance,
-    dailyBudget: state.dailyBudget,
-    reminderEnabled: state.reminderEnabled,
-    reminderTime: state.reminderTime,
-    reminderTime2: state.reminderTime2
-  });
+async function saveSettings(changes) {
+  return commitVaultChange(() => idbTransaction(['settings'], 'readwrite', (tx, finish, abort) => {
+    const store = tx.objectStore('settings');
+    readRequests([store.get('preferences')], value => {
+      store.put({ ...readPreferences(value), ...changes });
+    }, abort);
+  }), 'Vault could not save the settings. Please try again.');
 }
 
 // ============================================================================
 // FINANCIAL ENGINE
 // ============================================================================
 function formatMoney(amount, currency = state.currency) {
-  const curr = CURRENCIES[currency] || CURRENCIES.USD;
-  const num = Math.abs(amount).toLocaleString('en-US', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2
+  const curr = Object.hasOwn(CURRENCIES, currency) ? CURRENCIES[currency] : CURRENCIES.USD;
+  const isLbp = curr.code === 'LBP';
+  const converted = isLbp ? amount * LBP_RATE : amount;
+  const digits = isLbp ? 0 : 2;
+  const num = Math.abs(converted).toLocaleString('en-US', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits
   });
-  return `${amount < 0 ? '-' : ''}${curr.symbol}${num}`;
+  const negative = converted < 0 && Math.abs(converted) >= (isLbp ? 0.5 : 0.005);
+  return `${negative ? '-' : ''}${curr.symbol}${num}`;
 }
 
-function getTodayISO() {
-  return new Date().toISOString().split('T')[0];
+function getTodayISO(date = new Date()) {
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${String(date.getFullYear()).padStart(4, '0')}-${month}-${day}`;
 }
 
 function getCurrentMonthISO() {
-  const d = new Date();
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  return `${year}-${month}`;
+  return getTodayISO().slice(0, 7);
 }
 
 function calculateRealTimeBalance() {
@@ -267,143 +328,166 @@ function registerPWA() {
   }
 }
 
-function checkNotificationStatus() {
-  const bellIcon = document.getElementById('bellIcon');
-  const banner = document.getElementById('reminderBanner');
-  const toggle = document.getElementById('toggleReminder');
-  const timeInput = document.getElementById('reminderTimeInput');
-  const time2Input = document.getElementById('reminderTime2Input');
+const REMINDER_SLOTS = [
+  { key: 'reminderTime', title: 'Vault midday reminder' },
+  { key: 'reminderTime2', title: 'Vault evening reminder' }
+];
+let reminderInterval = null;
+let reminderBannerDismissed = false;
 
-  if (timeInput) timeInput.value = state.reminderTime || '13:00';
-  if (time2Input) time2Input.value = state.reminderTime2 || '20:30';
-  if (toggle) toggle.checked = state.reminderEnabled;
-
-  if ('Notification' in window) {
-    if (Notification.permission === 'granted' && state.reminderEnabled) {
-      if (bellIcon) bellIcon.parentElement.classList.add('active-bell');
-      if (banner) banner.style.display = 'none';
-    } else if (Notification.permission === 'default' && !state.reminderEnabled) {
-      if (banner) banner.style.display = 'block';
-      if (bellIcon) bellIcon.parentElement.classList.remove('active-bell');
-    } else {
-      if (banner) banner.style.display = 'none';
-    }
-  }
-
-  scheduleLocalDailyReminder();
+function getNotificationPermission() {
+  return typeof Notification === 'undefined' ? 'unsupported' : Notification.permission;
 }
 
-async function requestNotificationPermission() {
-  if (!('Notification' in window)) {
-    alert('This browser does not support notifications.');
+function checkNotificationStatus() {
+  const permission = getNotificationPermission();
+  const active = permission === 'granted' && state.reminderEnabled;
+  document.getElementById('btnOpenReminderSettings')?.classList.toggle('active-bell', active);
+  const banner = document.getElementById('reminderBanner');
+  if (banner) {
+    banner.hidden = reminderBannerDismissed || state.reminderEnabled || permission !== 'default';
+  }
+  if (!active) {
+    clearInterval(reminderInterval);
+    reminderInterval = null;
     return;
   }
+  if (reminderInterval === null) {
+    reminderInterval = setInterval(checkAndTriggerScheduledReminders, 30_000);
+  }
+  void checkAndTriggerScheduledReminders();
+}
 
-  const permission = await Notification.requestPermission();
-  if (permission === 'granted') {
-    state.reminderEnabled = true;
-    await saveSettings();
-    checkNotificationStatus();
-    sendNotification(
-      'Vault Daily Reminders Active',
-      `You will receive 2 daily nudges (at ${state.reminderTime} and ${state.reminderTime2}) to record your spending.`,
-      'vault-setup-success'
-    );
+function setReminderStatus(message) {
+  const status = document.getElementById('reminderStatus');
+  if (status) status.textContent = message;
+}
+
+function notificationPermissionMessage(permission) {
+  if (permission === 'unsupported') return 'Notifications are unavailable in this browser or window.';
+  if (permission === 'denied') return 'Notifications are blocked. Allow them in your browser settings and try again.';
+  return 'Allow notifications when your browser asks, then try again.';
+}
+
+async function ensureNotificationPermission() {
+  let permission = getNotificationPermission();
+  try {
+    if (permission === 'default') permission = await Notification.requestPermission();
+  } catch (error) {
+    console.warn('Could not request notification permission:', error);
+  }
+  checkNotificationStatus();
+  if (permission !== 'granted') setReminderStatus(notificationPermissionMessage(permission));
+  return permission === 'granted';
+}
+
+async function sendReminderNotification(index, test = false) {
+  if (getNotificationPermission() !== 'granted') throw new Error('Notification permission is unavailable.');
+  const { title } = REMINDER_SLOTS[index];
+  const spentToday = getSpentToday();
+  const body = spentToday > 0
+    ? `You’ve logged ${formatMoney(spentToday)} in spending today. Add any purchases you missed.`
+    : 'Remember to log today’s spending in Vault.';
+  const options = { body, icon: './icon-192.svg', tag: `vault-${test ? 'test' : 'daily'}-reminder-${index + 1}` };
+  const registration = await navigator.serviceWorker?.getRegistration();
+  if (registration?.active) {
+    await registration.showNotification(test ? title + ' (test)' : title, options);
+  } else {
+    new Notification(test ? title + ' (test)' : title, options);
   }
 }
 
-function sendNotification(title = 'Vault Spending Check', body = 'Remember to log what you spent today!', tag = 'vault-daily-reminder') {
-  if (!('Notification' in window) || Notification.permission !== 'granted') return;
-
-  const options = {
-    body: body,
-    icon: './icon-192.svg',
-    badge: './icon-192.svg',
-    tag: tag,
-    renotify: true
-  };
-
-  if (navigator.serviceWorker && navigator.serviceWorker.controller) {
-    navigator.serviceWorker.ready.then(reg => {
-      reg.showNotification(title, options);
-    });
-  } else {
-    try {
-      new Notification(title, options);
-    } catch (e) {
-      console.warn('Direct notification fallback error:', e);
-    }
+async function sendTestNotification(index) {
+  if (!await ensureNotificationPermission()) return;
+  try {
+    await sendReminderNotification(index, true);
+    setReminderStatus('Test notification sent.');
+  } catch (error) {
+    console.warn('Could not send test notification:', error);
+    setReminderStatus('Vault could not send the test notification. Try again from your installed app or browser.');
   }
+}
+
+function reminderIsDue(time, now) {
+  if (!isBackupTime(time)) return false;
+  const [hours, minutes] = time.split(':').map(Number);
+  const difference = now.getHours() * 60 + now.getMinutes() - (hours * 60 + minutes);
+  return difference >= 0 && difference <= 1;
+}
+
+async function deliverScheduledReminder(slot, index, now) {
+  const key = 'reminderDelivery' + (index + 1);
+  const date = getTodayISO(now);
+  const token = newRecordId('reminder_');
+  const claimed = await idbTransaction(['settings'], 'readwrite', (tx, finish, abort) => {
+    const store = tx.objectStore('settings');
+    readRequests([store.get('preferences'), store.get(key)], (saved, delivery) => {
+      const preferences = readPreferences(saved);
+      if (!preferences.reminderEnabled || delivery?.date === date || !reminderIsDue(preferences[slot.key], now)) return;
+      store.put({ key, date, token });
+      finish(true);
+    }, abort);
+  });
+  if (!claimed) return;
+
+  try {
+    await sendReminderNotification(index);
+  } catch (error) {
+    await idbTransaction(['settings'], 'readwrite', (tx, finish, abort) => {
+      const store = tx.objectStore('settings');
+      readRequests([store.get(key)], delivery => {
+        if (delivery?.token === token) store.delete(key);
+      }, abort);
+    });
+    throw error;
+  }
+}
+
+async function checkAndTriggerScheduledReminders() {
+  if (!state.reminderEnabled || getNotificationPermission() !== 'granted') return;
+  const now = new Date();
+  await Promise.all(REMINDER_SLOTS.map(async (slot, index) => {
+    if (!reminderIsDue(state[slot.key], now)) return;
+    try {
+      await deliverScheduledReminder(slot, index, now);
+    } catch (error) {
+      console.warn('Could not deliver scheduled reminder:', error);
+    }
+  }));
+}
+
+function openReminderSettings() {
+  if (document.querySelector('.ios-modal-backdrop.open')) return;
+  document.getElementById('toggleReminder').checked = state.reminderEnabled;
+  document.getElementById('reminderTimeInput').value = state.reminderTime;
+  document.getElementById('reminderTime2Input').value = state.reminderTime2;
+  const permission = getNotificationPermission();
+  setReminderStatus(permission === 'denied' || permission === 'unsupported' ? notificationPermissionMessage(permission) : '');
+  openModal('reminderModal', 'toggleReminder');
   haptic();
 }
 
-function sendTestNotification(slot = 1) {
-  const spentToday = getSpentToday();
-  if (slot === 1) {
-    const msg = spentToday > 0 
-      ? `Midday Check: You've logged ${formatMoney(spentToday)} today. Any other morning or lunch purchases to record?`
-      : `Midday Check: Remember to log your morning & lunch purchases in Vault!`;
-    sendNotification('Vault Midday Reminder (Alert 1 of 2)', msg, 'vault-test-1');
-  } else {
-    const msg = spentToday > 0 
-      ? `Evening Review: Total logged today: ${formatMoney(spentToday)}. Tap to add any dinner or late purchases.`
-      : `Evening Review: Did you have any purchases today? Take 10 seconds to log them before bed.`;
-    sendNotification('Vault Evening Review (Alert 2 of 2)', msg, 'vault-test-2');
-  }
-}
-
-function scheduleLocalDailyReminder() {
-  if (!state.reminderEnabled || !('Notification' in window) || Notification.permission !== 'granted') return;
-
-  if (window._reminderInterval) clearInterval(window._reminderInterval);
-
-  // Check every 30 seconds for scheduled times
-  window._reminderInterval = setInterval(() => {
-    checkAndTriggerScheduledReminders();
-  }, 30000);
-
-  checkAndTriggerScheduledReminders();
-}
-
-function checkAndTriggerScheduledReminders() {
-  if (!state.reminderEnabled || !('Notification' in window) || Notification.permission !== 'granted') return;
-
-  const now = new Date();
-  const currentHM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-  const today = getTodayISO();
-
-  const time1 = state.reminderTime || '13:00';
-  const time2 = state.reminderTime2 || '20:30';
-
-  const isMatchingTime = (targetHM) => {
-    if (!targetHM) return false;
-    if (currentHM === targetHM) return true;
-    const [currH, currM] = currentHM.split(':').map(Number);
-    const [targetH, targetM] = targetHM.split(':').map(Number);
-    const diff = (currH * 60 + currM) - (targetH * 60 + targetM);
-    return diff >= 0 && diff <= 1; // within current or immediately next minute
-  };
-
-  const spentToday = getSpentToday();
-
-  // 1st Notification: Midday / Afternoon check
-  if (isMatchingTime(time1) && localStorage.getItem('last_reminder_1_date') !== today) {
-    const message = spentToday > 0 
-      ? `Midday Check: You've logged ${formatMoney(spentToday)} today. Any other morning or lunch purchases to record?`
-      : `Midday Check: Remember to log your morning & lunch purchases in Vault!`;
-
-    sendNotification('Vault Midday Reminder', message, 'vault-daily-reminder-1');
-    localStorage.setItem('last_reminder_1_date', today);
+async function saveReminderSettings() {
+  const button = document.getElementById('btnSaveReminderSettings');
+  if (button.disabled) return;
+  const reminderEnabled = document.getElementById('toggleReminder').checked;
+  const reminderTime = document.getElementById('reminderTimeInput').value;
+  const reminderTime2 = document.getElementById('reminderTime2Input').value;
+  if (!isBackupTime(reminderTime) || !isBackupTime(reminderTime2)) {
+    setReminderStatus('Enter a valid time for each reminder.');
+    return;
   }
 
-  // 2nd Notification: Evening review
-  if (isMatchingTime(time2) && localStorage.getItem('last_reminder_2_date') !== today) {
-    const message = spentToday > 0 
-      ? `Evening Review: Total logged today: ${formatMoney(spentToday)}. Tap to add any dinner or late purchases.`
-      : `Evening Review: Did you spend anything today? Take 10 seconds to log your expenses.`;
-
-    sendNotification('Vault Evening Review', message, 'vault-daily-reminder-2');
-    localStorage.setItem('last_reminder_2_date', today);
+  button.disabled = true;
+  try {
+    if (reminderEnabled && !await ensureNotificationPermission()) return;
+    if (await saveSettings({ reminderEnabled, reminderTime, reminderTime2 })) {
+      setReminderStatus(reminderEnabled ? 'Reminder settings saved.' : 'Reminders turned off.');
+    } else {
+      setReminderStatus('Vault could not save your reminder settings.');
+    }
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -416,19 +500,47 @@ function haptic() {
 // ============================================================================
 // RENDERERS
 // ============================================================================
-function renderAll() {
-  renderWalletMetrics();
-  renderDailyChart();
-  renderCategoryDonut();
-  renderTodayList();
-  renderDailyGroupedList();
-  renderFundsView();
-  renderAnalyticsView();
-  updateCategoryChips();
+const viewTabs = ['dashboard', 'daily', 'funds', 'analytics'];
+const dirtyViews = new Set(viewTabs);
+let renderedDate;
 
-  if (window.lucide) {
-    lucide.createIcons();
+function renderAll() {
+  for (const tab of viewTabs) dirtyViews.add(tab);
+  const currency = document.getElementById('currencySelect');
+  if (currency) currency.value = state.currency;
+  renderActiveView();
+}
+
+function renderActiveView() {
+  const today = getTodayISO();
+  if (today !== renderedDate) {
+    renderedDate = today;
+    dirtyViews.add('dashboard');
+    dirtyViews.add('daily');
   }
+
+  const tab = state.activeTab;
+  if (!dirtyViews.has(tab)) return;
+
+  switch (tab) {
+    case 'dashboard':
+      renderWalletMetrics();
+      renderDailyChart();
+      renderCategoryDonut();
+      renderTodayList();
+      break;
+    case 'daily':
+      renderDailyGroupedList();
+      break;
+    case 'funds':
+      renderFundsView();
+      break;
+    case 'analytics':
+      renderAnalyticsView();
+      break;
+  }
+  dirtyViews.delete(tab);
+  if (tab !== 'daily' && window.lucide) lucide.createIcons();
 }
 
 function renderWalletMetrics() {
@@ -443,8 +555,7 @@ function renderWalletMetrics() {
 
   const heroFundsLBP = document.getElementById('heroTotalFundsLBP');
   if (heroFundsLBP) {
-    const lbpK = Math.round((totalFunds * LBP_RATE) / 1000);
-    heroFundsLBP.textContent = `≈ ${lbpK.toLocaleString()}k L.L (89,000/$)`;
+    heroFundsLBP.textContent = `≈ ${formatMoney(totalFunds, state.currency === 'LBP' ? 'USD' : 'LBP')} (89,000/$)`;
   }
 
   const heroToday = document.getElementById('heroSpentToday');
@@ -461,68 +572,56 @@ function renderWalletMetrics() {
   const budgetText = document.getElementById('dailyBudgetText');
   if (budgetText) budgetText.textContent = `Target: ${formatMoney(target)}/day`;
 
-  const pct = Math.min(Math.round((spentToday / target) * 100), 100);
+  const pct = Math.round((spentToday / target) * 100);
+  const delta = spentToday - target;
+  const displayUnit = state.currency === 'LBP' ? 1 / LBP_RATE : 0.01;
+  const overTarget = delta >= displayUnit / 2;
   const pctEl = document.getElementById('dailyBudgetPercentage');
   if (pctEl) pctEl.textContent = `${pct}%`;
 
   const fillEl = document.getElementById('dailyBudgetFill');
   if (fillEl) {
-    fillEl.style.width = `${pct}%`;
-    fillEl.style.background = spentToday > target ? 'var(--ios-red)' : 'var(--ios-blue)';
+    fillEl.style.width = `${Math.min(pct, 100)}%`;
+    fillEl.style.background = overTarget ? 'var(--ios-red)' : 'var(--ios-blue)';
   }
 
   const remainEl = document.getElementById('dailyRemainingText');
   if (remainEl) {
-    if (spentToday === 0) {
-      remainEl.textContent = `${formatMoney(target)} remaining today`;
-    } else if (spentToday <= target) {
-      remainEl.textContent = `${formatMoney(target - spentToday)} remaining today`;
-    } else {
-      remainEl.textContent = `${formatMoney(spentToday - target)} over target`;
-    }
+    remainEl.textContent = overTarget
+      ? `${formatMoney(delta)} over target`
+      : `${formatMoney(Math.max(0, -delta))} remaining today`;
   }
-
-  // Update Currency Symbols
-  const curr = CURRENCIES[state.currency]?.symbol || '$';
-  document.querySelectorAll('#fundsCurrencyPrefix, #currInputPrefix, #currInflowPrefix, #currTargetPrefix, #sheetCurrSymbol').forEach(el => {
-    el.textContent = curr;
-  });
-
-  const currSelect = document.getElementById('currencySelect');
-  if (currSelect) currSelect.value = state.currency;
 }
 
 // Chart 1: Daily Spending Trend
 function renderDailyChart() {
+  const subtitle = document.getElementById('dailyTrendSubtitle');
+  if (subtitle) subtitle.textContent = state.chartRange === 'week' ? 'Daily expenses over the last 14 days' : 'Daily expenses this month';
   const canvas = document.getElementById('dailySpendingChart');
-  if (!canvas) return;
+  if (!canvas || typeof Chart !== 'function') return;
   const ctx = canvas.getContext('2d');
 
-  let labels = [];
-  let dataPoints = [];
+  const labels = [];
+  const dataPoints = [];
   const now = new Date();
+  const totals = new Map();
+  for (const tx of state.transactions) {
+    if (tx.type === 'expense') totals.set(tx.date, (totals.get(tx.date) || 0) + Number(tx.amount));
+  }
 
   if (state.chartRange === 'week') {
     for (let i = 13; i >= 0; i--) {
-      const d = new Date();
+      const d = new Date(now);
       d.setDate(d.getDate() - i);
-      const iso = d.toISOString().split('T')[0];
-      const sum = state.transactions
-        .filter(tx => tx.type === 'expense' && tx.date === iso)
-        .reduce((s, tx) => s + (Number(tx.amount) || 0), 0);
       labels.push(d.toLocaleDateString('en-US', { month: 'numeric', day: 'numeric' }));
-      dataPoints.push(sum);
+      dataPoints.push(totals.get(getTodayISO(d)) || 0);
     }
   } else {
     const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
     for (let day = 1; day <= daysInMonth; day++) {
       const d = new Date(now.getFullYear(), now.getMonth(), day);
-      const iso = d.toISOString().split('T')[0];
-      const sum = state.transactions
-        .filter(tx => tx.type === 'expense' && tx.date === iso)
-        .reduce((s, tx) => s + (Number(tx.amount) || 0), 0);
       labels.push(day);
-      dataPoints.push(sum);
+      dataPoints.push(totals.get(getTodayISO(d)) || 0);
     }
   }
 
@@ -534,7 +633,7 @@ function renderDailyChart() {
       labels: labels,
       datasets: [{
         data: dataPoints,
-        backgroundColor: '#0a84ff',
+        backgroundColor: '#82b4ff',
         borderRadius: 4,
         barThickness: state.chartRange === 'week' ? 12 : 6
       }]
@@ -545,8 +644,8 @@ function renderDailyChart() {
       plugins: {
         legend: { display: false },
         tooltip: {
-          backgroundColor: '#1c1c1e',
-          titleColor: '#8e8e93',
+          backgroundColor: '#141414',
+          titleColor: '#a6a6a6',
           bodyColor: '#ffffff',
           borderColor: 'rgba(255, 255, 255, 0.1)',
           borderWidth: 0.5,
@@ -556,13 +655,13 @@ function renderDailyChart() {
         }
       },
       scales: {
-        x: { grid: { display: false }, ticks: { color: '#636366', font: { size: 10 } } },
+        x: { grid: { display: false }, ticks: { color: '#a6a6a6', font: { size: 10 } } },
         y: {
           grid: { color: 'rgba(255, 255, 255, 0.05)' },
           ticks: {
-            color: '#636366',
+            color: '#a6a6a6',
             font: { size: 10 },
-            callback: (v) => CURRENCIES[state.currency]?.symbol + v
+            callback: (v) => formatMoney(v)
           }
         }
       }
@@ -573,32 +672,19 @@ function renderDailyChart() {
 // Chart 2: Category Donut & List
 function renderCategoryDonut() {
   const canvas = document.getElementById('categoryDonutChart');
-  if (!canvas) return;
-  const ctx = canvas.getContext('2d');
 
-  const catMap = {};
-  CATEGORIES.forEach(c => catMap[c.name] = { total: 0, color: c.color, icon: c.icon });
-
-  state.transactions
-    .filter(tx => tx.type === 'expense')
-    .forEach(tx => {
-      const cat = tx.category || 'Other';
-      if (!catMap[cat]) catMap[cat] = { total: 0, color: '#8e8e93', icon: '📦' };
-      catMap[cat].total += Number(tx.amount) || 0;
-    });
-
-  const active = Object.entries(catMap).filter(([_, v]) => v.total > 0).sort((a, b) => b[1].total - a[1].total);
+  const active = getCategoryTotals();
   const total = active.reduce((s, item) => s + item[1].total, 0);
 
   if (categoryChart) categoryChart.destroy();
 
-  categoryChart = new Chart(ctx, {
+  categoryChart = canvas && typeof Chart === 'function' ? new Chart(canvas, {
     type: 'doughnut',
     data: {
       labels: active.length ? active.map(i => i[0]) : ['No Data'],
       datasets: [{
         data: active.length ? active.map(i => i[1].total) : [1],
-        backgroundColor: active.length ? active.map(i => i[1].color) : ['#2c2c2e'],
+        backgroundColor: active.length ? active.map(i => i[1].color) : ['#383838'],
         borderWidth: 0
       }]
     },
@@ -610,20 +696,20 @@ function renderCategoryDonut() {
         legend: { display: false },
         tooltip: {
           enabled: active.length > 0,
-          backgroundColor: '#1c1c1e',
+          backgroundColor: '#141414',
           callbacks: {
             label: (c) => `${c.label}: ${formatMoney(c.raw)}`
           }
         }
       }
     }
-  });
+  }) : null;
 
   const listEl = document.getElementById('categoryBarsList');
   if (!listEl) return;
 
   if (active.length === 0) {
-    listEl.innerHTML = `<div style="text-align: center; color: #8e8e93; font-size: 0.8rem; padding: 0.75rem;">No spending recorded yet.</div>`;
+    listEl.innerHTML = `<div style="text-align: center; color: #a6a6a6; font-size: 0.8rem; padding: 0.75rem;">No spending recorded yet.</div>`;
     return;
   }
 
@@ -633,11 +719,11 @@ function renderCategoryDonut() {
       <div class="cat-row">
         <div class="cat-row-left">
           <span class="cat-color-dot" style="background: ${item.color};"></span>
-          <span>${name}</span>
+          <span>${escapeHTML(name)}</span>
         </div>
         <div style="display: flex; gap: 0.5rem; font-weight: 600;">
           <span>${formatMoney(item.total)}</span>
-          <span style="color: #8e8e93;">${pct}%</span>
+          <span style="color: #a6a6a6;">${pct}%</span>
         </div>
       </div>
     `;
@@ -654,8 +740,8 @@ function renderTodayList() {
 
   if (todayTxs.length === 0) {
     container.innerHTML = `
-      <div style="text-align: center; color: #8e8e93; font-size: 0.82rem; padding: 1.5rem 1rem;">
-        No purchases logged today yet.
+      <div class="overview-empty-message">
+        No transactions logged today yet.
       </div>
     `;
     return;
@@ -664,109 +750,231 @@ function renderTodayList() {
   container.innerHTML = todayTxs.slice(0, 5).map(tx => renderTxRowHTML(tx)).join('');
 }
 
-// Daily Grouped View
-function renderDailyGroupedList() {
+// Transaction History
+const historyPageSize = 50;
+let historyLimit = historyPageSize;
+const historyMonthFormat = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'UTC', month: 'long', year: 'numeric'
+});
+const historyDayFormats = {
+  month: new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric' }),
+  all: new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })
+};
+
+function getHistoryMonths(period) {
+  const months = new Set([getCurrentMonthISO()]);
+  if (period !== 'all') months.add(period);
+  for (const tx of state.transactions) {
+    if (validRecordDate(tx.date)) months.add(tx.date.slice(0, 7));
+  }
+  return [...months].sort();
+}
+
+function stepHistoryMonth(offset) {
+  const period = state.historyPeriod ?? getCurrentMonthISO();
+  if (period === 'all') return;
+  const months = getHistoryMonths(period);
+  if (offset < 0 ? period <= months[0] : period >= months.at(-1)) return;
+  const month = new Date(period + '-01T00:00:00');
+  month.setMonth(month.getMonth() + offset);
+  state.historyPeriod = getTodayISO(month).slice(0, 7);
+  resetHistoryResults();
+}
+
+function resetHistoryResults() {
+  historyLimit = historyPageSize;
+  renderDailyGroupedList();
+}
+
+function showOlderHistory() {
+  const firstOlderIndex = historyLimit;
+  historyLimit += historyPageSize;
+  renderDailyGroupedList(firstOlderIndex);
+  const firstOlderRow = document.getElementById('dailyGroupedContainer')?.querySelectorAll('.ios-list-row')[firstOlderIndex];
+  if (firstOlderRow) {
+    firstOlderRow.tabIndex = -1;
+    firstOlderRow.focus();
+  }
+}
+
+function renderHistoryControls(period, transactions) {
+  const select = document.getElementById('historyPeriod');
+  if (!select) return;
+  const months = getHistoryMonths(period);
+  document.getElementById('historyPrevious').disabled = period === 'all' || period <= months[0];
+  document.getElementById('historyNext').disabled = period === 'all' || period >= months.at(-1);
+  const options = [
+    '<option value="all">All time</option>',
+    ...months.reverse().map(month => {
+      const label = historyMonthFormat.format(new Date(month + '-01T00:00:00Z'));
+      return `<option value="${month}">${label}</option>`;
+    })
+  ].join('');
+  if (select.innerHTML !== options) select.innerHTML = options;
+  select.value = period;
+
+  let expenses = 0;
+  let income = 0;
+  for (const tx of transactions) {
+    if (tx.type === 'expense') expenses += Number(tx.amount) || 0;
+    if (tx.type === 'income') income += Number(tx.amount) || 0;
+  }
+  document.getElementById('historyExpenses').textContent = formatMoney(expenses);
+  document.getElementById('historyIncome').textContent = formatMoney(income);
+  document.getElementById('historyNet').textContent = formatMoney(income - expenses);
+}
+
+function renderDailyGroupedList(firstVisibleIndex = 0) {
   const container = document.getElementById('dailyGroupedContainer');
   const emptyState = document.getElementById('dailyEmptyState');
   if (!container) return;
 
+  const period = state.historyPeriod ?? getCurrentMonthISO();
+  const allTime = period === 'all';
+  const transactions = allTime
+    ? state.transactions
+    : state.transactions.filter(tx => validRecordDate(tx.date) && tx.date.startsWith(period + '-'));
+  if (firstVisibleIndex === 0) renderHistoryControls(period, transactions);
+
   const query = (document.getElementById('dailySearchInput')?.value || '').toLowerCase().trim();
   const typeFilter = document.querySelector('.seg-btn.active[data-type-filter]')?.dataset.typeFilter || 'all';
 
-  const filtered = state.transactions.filter(tx => {
+  const filtered = transactions.filter(tx => {
     if (typeFilter !== 'all' && tx.type !== typeFilter) return false;
     if (query) {
       const matchNote = (tx.note || '').toLowerCase().includes(query);
       const matchCat = (tx.category || '').toLowerCase().includes(query);
-      const matchAmt = String(tx.amount).includes(query);
-      if (!matchNote && !matchCat && !matchAmt) return false;
+      if (matchNote || matchCat) return true;
+      const matchRawAmount = [tx.amount, tx.inputAmount].some(amount => String(amount ?? '').toLowerCase().includes(query));
+      if (matchRawAmount) return true;
+      return /^[\d.,\s$lna∞-]+$/.test(query) && formatMoney(tx.amount).toLowerCase().includes(query);
     }
     return true;
   });
 
+  const showMore = document.getElementById('historyShowMore');
+  if (showMore) showMore.hidden = filtered.length <= historyLimit;
+
   if (filtered.length === 0) {
     container.innerHTML = '';
-    if (emptyState) emptyState.style.display = 'block';
+    if (emptyState) {
+      emptyState.style.display = 'block';
+      const hasRecords = transactions.length > 0;
+      emptyState.querySelector('h3').textContent = hasRecords
+        ? 'No matching transactions'
+        : allTime ? 'No transactions recorded' : 'No transactions this month';
+      emptyState.querySelector('p').textContent = hasRecords
+        ? 'Try another search or filter.'
+        : allTime ? 'Use the + button to add a transaction.' : 'Choose another period or use the + button to add a transaction.';
+    }
+    if (window.lucide) lucide.createIcons();
     return;
   }
 
   if (emptyState) emptyState.style.display = 'none';
 
   // Group by Date
-  const groups = {};
+  const groups = Object.create(null);
   filtered.forEach(tx => {
-    const d = tx.date || 'Unknown';
+    const d = validRecordDate(tx.date) ? tx.date : '';
     if (!groups[d]) groups[d] = [];
     groups[d].push(tx);
   });
 
-  const sortedDates = Object.keys(groups).sort((a, b) => new Date(b) - new Date(a));
+  const sortedDates = Object.keys(groups).sort().reverse();
   const today = getTodayISO();
-  const yesterday = new Date(Date.now() - 86400000).toISOString().split('T')[0];
+  const previousDay = new Date();
+  previousDay.setDate(previousDay.getDate() - 1);
+  const yesterday = getTodayISO(previousDay);
 
-  container.innerHTML = sortedDates.map(dateStr => {
+  const newGroups = [];
+  let groupStart = 0;
+  for (const dateStr of sortedDates) {
     const dayTxs = groups[dateStr];
-    const dayTotal = dayTxs
-      .filter(tx => tx.type === 'expense')
-      .reduce((s, tx) => s + (Number(tx.amount) || 0), 0);
+    const groupEnd = groupStart + dayTxs.length;
+    const start = Math.max(firstVisibleIndex - groupStart, 0);
+    const end = Math.min(historyLimit - groupStart, dayTxs.length);
+    groupStart = groupEnd;
+    if (start >= end) continue;
 
-    let friendly = dateStr;
-    if (dateStr === today) friendly = 'Today';
-    else if (dateStr === yesterday) friendly = 'Yesterday';
-    else {
-      friendly = new Date(dateStr + 'T00:00:00').toLocaleDateString('en-US', {
-        weekday: 'short', month: 'short', day: 'numeric'
-      });
+    const rows = dayTxs.slice(start, end).map(renderTxRowHTML).join('');
+    if (start > 0) {
+      // The first new rows can continue the date at the end of the previous batch.
+      container.lastElementChild.lastElementChild.insertAdjacentHTML('beforeend', rows);
+      continue;
     }
 
-    return `
+    let expenses = 0;
+    let income = 0;
+    let hasExpenses = false;
+    let hasIncome = false;
+    for (const tx of dayTxs) {
+      if (tx.type === 'expense') {
+        expenses += Number(tx.amount) || 0;
+        hasExpenses = true;
+      }
+      if (tx.type === 'income') {
+        income += Number(tx.amount) || 0;
+        hasIncome = true;
+      }
+    }
+    const total = hasIncome && hasExpenses ? `Net ${formatMoney(income - expenses)}`
+      : hasIncome ? `Income ${formatMoney(income)}`
+        : `Spent ${formatMoney(expenses)}`;
+
+    let friendly;
+    if (!dateStr) friendly = 'Unknown date';
+    else if (!allTime && dateStr === today) friendly = 'Today';
+    else if (!allTime && dateStr === yesterday) friendly = 'Yesterday';
+    else {
+      friendly = historyDayFormats[allTime ? 'all' : 'month'].format(new Date(dateStr + 'T00:00:00Z'));
+    }
+
+    newGroups.push(`
       <div class="ios-grouped-section">
         <div class="grouped-header-row">
-          <span class="grouped-title">${friendly}</span>
-          <span class="ios-caption" style="color: #ffffff; font-weight: 700;">${formatMoney(dayTotal)}</span>
+          <span class="grouped-title">${escapeHTML(friendly)}</span>
+          <span class="ios-caption" style="color: #ffffff; font-weight: 700;">${total}</span>
         </div>
         <div class="ios-grouped-list">
-          ${dayTxs.map(tx => renderTxRowHTML(tx)).join('')}
+          ${rows}
         </div>
       </div>
-    `;
-  }).join('');
+    `);
+    if (groupEnd >= historyLimit) break;
+  }
+  if (firstVisibleIndex === 0) container.innerHTML = newGroups.join('');
+  else if (newGroups.length) container.insertAdjacentHTML('beforeend', newGroups.join(''));
+  if (window.lucide) lucide.createIcons();
 }
 
 function renderTxRowHTML(tx) {
   const isExp = tx.type === 'expense';
-  const catObj = CATEGORIES.find(c => c.name === tx.category || c.id === tx.category) || { icon: 'layers', color: '#8e8e93' };
-
-  let mainDisplay = '';
-  let subDisplay = '';
-  if (tx.inputCurrency === 'LBP_K') {
-    mainDisplay = `${tx.inputAmount}k L.L`;
-    subDisplay = `≈ $${(Number(tx.amount) || 0).toFixed(2)}`;
-  } else {
-    mainDisplay = formatMoney(tx.amount);
-    const lbpK = Math.round(((Number(tx.amount) || 0) * LBP_RATE) / 1000);
-    subDisplay = `≈ ${lbpK.toLocaleString()}k L.L`;
-  }
+  const catObj = CATEGORIES.find(c => c.name === tx.category || c.id === tx.category) || { icon: 'layers', color: '#a6a6a6' };
+  const id = escapeHTML(tx.id);
+  const category = escapeHTML(catObj.name || tx.category || 'Other');
+  const mainDisplay = formatMoney(tx.amount);
+  const subDisplay = `≈ ${formatMoney(tx.amount, state.currency === 'LBP' ? 'USD' : 'LBP')}`;
 
   return `
-    <div class="ios-list-row" data-id="${tx.id}">
-      <div class="row-left" data-action="edit" data-id="${tx.id}" title="Tap to edit date, category, or amount">
+    <div class="ios-list-row" data-id="${id}">
+      <div class="row-left" data-action="edit" data-id="${id}" title="Tap to edit date, category, or amount">
         <div class="row-icon-circle" style="color: ${catObj.color};">
           <i data-lucide="${catObj.icon}"></i>
         </div>
         <div class="row-text">
-          <span class="row-title">${escapeHTML(tx.note || tx.category)}</span>
-          <span class="row-meta"><strong class="row-cat-badge">${escapeHTML(tx.category)}</strong> • ${escapeHTML(tx.paymentMethod || 'Cash')} • <span style="color: var(--ios-text-tertiary);">${subDisplay}</span></span>
+          <span class="row-title">${tx.note ? escapeHTML(tx.note) : category}</span>
+          <span class="row-meta"><strong class="row-cat-badge">${category}</strong> • ${escapeHTML(tx.paymentMethod || 'Cash')} • <span style="color: var(--ios-text-tertiary);">${subDisplay}</span></span>
         </div>
       </div>
       <div class="row-right">
         <span class="row-amount ${isExp ? 'expense' : 'income'}">
           ${isExp ? '-' : '+'}${mainDisplay}
         </span>
-        <button class="row-edit-btn" data-action="edit" data-id="${tx.id}" title="Edit Log">
+        <button class="row-edit-btn" data-action="edit" data-id="${id}" title="Edit Log" aria-label="Edit transaction">
           <i data-lucide="pencil"></i>
         </button>
-        <button class="row-delete-btn" data-action="delete" data-id="${tx.id}" title="Delete">
+        <button class="row-delete-btn" data-action="delete" data-id="${id}" title="Delete" aria-label="Delete transaction">
           <i data-lucide="trash-2"></i>
         </button>
       </div>
@@ -775,15 +983,22 @@ function renderTxRowHTML(tx) {
 }
 
 // Funds View
+const fundsHistoryPageSize = 10;
+let fundsHistoryLimit = fundsHistoryPageSize;
+
 function renderFundsView() {
   const total = calculateRealTimeBalance();
+  const symbol = CURRENCIES[state.currency]?.symbol || '$';
+  const prefix = document.getElementById('fundsCurrencyPrefix');
+  if (prefix) prefix.textContent = symbol;
   const totalEl = document.getElementById('fundsExactTotal');
-  if (totalEl) totalEl.textContent = total.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (totalEl) {
+    totalEl.textContent = formatMoney(total).replace(symbol, '');
+  }
 
   const totalLBP = document.getElementById('fundsExactTotalLBP');
   if (totalLBP) {
-    const lbpK = Math.round((total * LBP_RATE) / 1000);
-    totalLBP.textContent = `≈ ${lbpK.toLocaleString()}k L.L (89,000/$)`;
+    totalLBP.textContent = `≈ ${formatMoney(total, state.currency === 'LBP' ? 'USD' : 'LBP')} (89,000/$)`;
   }
 
   const statusEl = document.getElementById('fundsLastUpdated');
@@ -793,31 +1008,50 @@ function renderFundsView() {
 
   const list = document.getElementById('fundsAdjustmentList');
   if (!list) return;
+  const showOlder = document.getElementById('btnShowOlderFunds');
+  if (showOlder) showOlder.hidden = state.adjustments.length <= fundsHistoryLimit;
 
   if (state.adjustments.length === 0) {
-    list.innerHTML = `<div style="text-align: center; color: #8e8e93; font-size: 0.82rem; padding: 1.25rem;">No manual adjustments or inflows yet.</div>`;
+    list.innerHTML = `<div style="text-align: center; color: #a6a6a6; font-size: 0.82rem; padding: 1.25rem;">No manual adjustments or inflows yet.</div>`;
     return;
   }
 
-  list.innerHTML = state.adjustments.slice(0, 10).map(item => `
+  list.innerHTML = state.adjustments.slice(0, fundsHistoryLimit).map(item => `
     <div class="ios-list-row">
       <div class="row-left">
-        <div class="row-icon-circle" style="color: var(--ios-green);">
-          <i data-lucide="arrow-down-left"></i>
+        <div class="row-icon-circle" style="color: var(${item.isCalibration ? '--ios-blue' : '--income'});">
+          <i data-lucide="${item.isCalibration ? 'wallet' : 'arrow-down-left'}"></i>
         </div>
         <div class="row-text">
           <span class="row-title">${escapeHTML(item.source || 'Funds Update')}</span>
-          <span class="row-meta">${item.date} • ${item.account || 'Vault'}</span>
+          <span class="row-meta">${escapeHTML(item.date)} • ${item.isCalibration ? 'Exact balance set' : escapeHTML(item.account || 'Vault')}</span>
         </div>
       </div>
       <div class="row-right">
-        <span class="row-amount income">+${formatMoney(item.amount)}</span>
+        <span class="row-amount ${item.isCalibration ? '' : item.amount < 0 ? 'expense' : 'income'}">${!item.isCalibration && item.amount > 0 ? '+' : ''}${formatMoney(item.amount)}</span>
       </div>
     </div>
   `).join('');
 }
 
 // Analytics View
+function getCategoryTotals() {
+  const totals = new Map();
+  for (const tx of state.transactions) {
+    if (tx.type !== 'expense') continue;
+    const name = tx.category || 'Other';
+    const category = CATEGORIES.find(c => c.id === name || c.name === name);
+    const label = category?.name || name;
+    if (!totals.has(label)) {
+      totals.set(label, { total: 0, count: 0, icon: category?.icon || 'layers', color: category?.color || '#a6a6a6' });
+    }
+    const subtotal = totals.get(label);
+    subtotal.total += Number(tx.amount) || 0;
+    subtotal.count++;
+  }
+  return [...totals].filter(([, item]) => item.total > 0).sort((a, b) => b[1].total - a[1].total);
+}
+
 function renderAnalyticsView() {
   renderDayOfWeekChart();
   renderPaymentMethodChart();
@@ -825,31 +1059,19 @@ function renderAnalyticsView() {
   const list = document.getElementById('analyticsCategoryList');
   if (!list) return;
 
-  const catMap = {};
-  CATEGORIES.forEach(c => catMap[c.name] = { total: 0, count: 0, icon: c.icon });
-
-  state.transactions
-    .filter(tx => tx.type === 'expense')
-    .forEach(tx => {
-      const c = tx.category || 'Other';
-      if (!catMap[c]) catMap[c] = { total: 0, count: 0, icon: '📦' };
-      catMap[c].total += Number(tx.amount) || 0;
-      catMap[c].count += 1;
-    });
-
-  const sorted = Object.entries(catMap).filter(item => item[1].total > 0).sort((a, b) => b[1].total - a[1].total);
+  const sorted = getCategoryTotals();
 
   if (sorted.length === 0) {
-    list.innerHTML = `<div style="text-align: center; color: #8e8e93; font-size: 0.82rem; padding: 1.25rem;">No historical data available yet.</div>`;
+    list.innerHTML = `<div style="text-align: center; color: #a6a6a6; font-size: 0.82rem; padding: 1.25rem;">No historical data available yet.</div>`;
     return;
   }
 
   list.innerHTML = sorted.map(([name, item]) => `
     <div class="ios-list-row">
       <div class="row-left">
-        <div class="row-icon-circle">${item.icon}</div>
+        <div class="row-icon-circle" style="color: ${item.color};"><i data-lucide="${item.icon}"></i></div>
         <div class="row-text">
-          <span class="row-title">${name}</span>
+          <span class="row-title">${escapeHTML(name)}</span>
           <span class="row-meta">${item.count} transaction${item.count === 1 ? '' : 's'}</span>
         </div>
       </div>
@@ -862,7 +1084,7 @@ function renderAnalyticsView() {
 
 function renderDayOfWeekChart() {
   const canvas = document.getElementById('dayOfWeekChart');
-  if (!canvas) return;
+  if (!canvas || typeof Chart !== 'function') return;
   const ctx = canvas.getContext('2d');
 
   const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -871,7 +1093,7 @@ function renderDayOfWeekChart() {
   state.transactions.forEach(tx => {
     if (tx.type === 'expense' && tx.date) {
       const dayIdx = new Date(tx.date + 'T00:00:00').getDay();
-      totals[dayIdx] += Number(tx.amount) || 0;
+      if (Number.isInteger(dayIdx)) totals[dayIdx] += Number(tx.amount) || 0;
     }
   });
 
@@ -883,7 +1105,7 @@ function renderDayOfWeekChart() {
       labels: days,
       datasets: [{
         data: totals,
-        backgroundColor: '#5e5ce6',
+        backgroundColor: '#bad4ff',
         borderRadius: 4,
         barThickness: 16
       }]
@@ -894,17 +1116,17 @@ function renderDayOfWeekChart() {
       plugins: {
         legend: { display: false },
         tooltip: {
-          backgroundColor: '#1c1c1e',
+          backgroundColor: '#141414',
           callbacks: { label: (c) => `Total: ${formatMoney(c.raw)}` }
         }
       },
       scales: {
-        x: { grid: { display: false }, ticks: { color: '#636366' } },
+        x: { grid: { display: false }, ticks: { color: '#a6a6a6' } },
         y: {
           grid: { color: 'rgba(255, 255, 255, 0.05)' },
           ticks: {
-            color: '#636366',
-            callback: (v) => CURRENCIES[state.currency]?.symbol + v
+            color: '#a6a6a6',
+            callback: (v) => formatMoney(v)
           }
         }
       }
@@ -914,10 +1136,10 @@ function renderDayOfWeekChart() {
 
 function renderPaymentMethodChart() {
   const canvas = document.getElementById('paymentMethodChart');
-  if (!canvas) return;
+  if (!canvas || typeof Chart !== 'function') return;
   const ctx = canvas.getContext('2d');
 
-  const methods = { 'Cash': 0, 'Card': 0, 'Bank Transfer': 0, 'Digital Wallet': 0 };
+  const methods = Object.assign(Object.create(null), { 'Cash': 0, 'Card': 0, 'Bank Transfer': 0, 'Digital Wallet': 0 });
   state.transactions.forEach(tx => {
     if (tx.type === 'expense') {
       const pm = tx.paymentMethod || 'Cash';
@@ -927,6 +1149,7 @@ function renderPaymentMethodChart() {
 
   const labels = Object.keys(methods).filter(k => methods[k] > 0);
   const data = labels.map(k => methods[k]);
+  const colors = ['#82b4ff', '#bad4ff', '#dedede', '#777777'];
 
   if (paymentChart) paymentChart.destroy();
 
@@ -936,7 +1159,7 @@ function renderPaymentMethodChart() {
       labels: labels.length ? labels : ['No Data'],
       datasets: [{
         data: data.length ? data : [1],
-        backgroundColor: ['#30d158', '#0a84ff', '#ffd60a', '#bf5af2'],
+        backgroundColor: data.length ? data.map((_, index) => colors[index % colors.length]) : ['#383838'],
         borderWidth: 0
       }]
     },
@@ -945,9 +1168,13 @@ function renderPaymentMethodChart() {
       maintainAspectRatio: false,
       cutout: '70%',
       plugins: {
+        tooltip: {
+          enabled: data.length > 0,
+          callbacks: { label: (c) => `${c.label}: ${formatMoney(c.raw)}` }
+        },
         legend: {
           position: 'right',
-          labels: { color: '#8e8e93', font: { size: 11 } }
+          labels: { color: '#a6a6a6', font: { size: 11 } }
         }
       }
     }
@@ -959,11 +1186,14 @@ function updateCategoryChips() {
   if (!container) return;
 
   const currentSelected = document.getElementById('sheetSelectedCategory')?.value || CATEGORIES[0].name;
+  const canonical = CATEGORIES.find(cat => cat.id === currentSelected || cat.name === currentSelected);
+  const selectedName = canonical?.name || currentSelected;
+  const choices = canonical ? CATEGORIES : [...CATEGORIES, { name: selectedName, icon: 'layers' }];
 
-  container.innerHTML = CATEGORIES.map((cat) => `
-    <button type="button" class="category-chip ${cat.name === currentSelected ? 'selected' : ''}" data-cat="${cat.name}">
+  container.innerHTML = choices.map((cat) => `
+    <button type="button" class="category-chip ${cat.name === selectedName ? 'selected' : ''}" data-cat="${escapeHTML(cat.name)}" aria-pressed="${cat.name === selectedName}">
       <i data-lucide="${cat.icon}"></i>
-      <span>${cat.name}</span>
+      <span>${escapeHTML(cat.name)}</span>
     </button>
   `).join('');
 
@@ -975,8 +1205,10 @@ function updateCategoryChips() {
     container.addEventListener('click', (e) => {
       const chip = e.target.closest('.category-chip');
       if (!chip) return;
-      container.querySelectorAll('.category-chip').forEach(c => c.classList.remove('selected'));
-      chip.classList.add('selected');
+      container.querySelectorAll('.category-chip').forEach(c => {
+        c.classList.toggle('selected', c === chip);
+        c.setAttribute('aria-pressed', String(c === chip));
+      });
       const input = document.getElementById('sheetSelectedCategory');
       if (input) input.value = chip.dataset.cat;
       haptic();
@@ -989,6 +1221,12 @@ function updateCategoryChips() {
 // EVENT LISTENERS & GESTURES
 // ============================================================================
 function setupEventListeners() {
+  window.setInterval(renderActiveView, 60_000);
+  window.addEventListener('focus', renderActiveView);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) renderActiveView();
+  });
+
   // Tab Bar Switching
   document.querySelectorAll('.tab-item:not(.center-add-tab)').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -1001,8 +1239,10 @@ function setupEventListeners() {
   // Chart range segmented buttons
   document.querySelectorAll('.seg-btn[data-chart]').forEach(btn => {
     btn.addEventListener('click', () => {
-      document.querySelectorAll('.seg-btn[data-chart]').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
+      document.querySelectorAll('.seg-btn[data-chart]').forEach(b => {
+        b.classList.toggle('active', b === btn);
+        b.setAttribute('aria-pressed', String(b === btn));
+      });
       state.chartRange = btn.dataset.chart;
       renderDailyChart();
       haptic();
@@ -1011,10 +1251,21 @@ function setupEventListeners() {
 
   // Currency select
   document.getElementById('currencySelect')?.addEventListener('change', async (e) => {
-    state.currency = e.target.value;
-    await saveSettings();
-    renderAll();
+    if (!Object.hasOwn(CURRENCIES, e.target.value)) return;
+    await saveSettings({ currency: e.target.value });
     haptic();
+  });
+
+  document.getElementById('btnShowOlderFunds')?.addEventListener('click', () => {
+    const firstOlderIndex = fundsHistoryLimit;
+    fundsHistoryLimit += fundsHistoryPageSize;
+    dirtyViews.add('funds');
+    renderActiveView();
+    const firstOlderRow = document.getElementById('fundsAdjustmentList')?.children[firstOlderIndex];
+    if (firstOlderRow) {
+      firstOlderRow.tabIndex = -1;
+      firstOlderRow.focus();
+    }
   });
 
   // Open Log Modal (Bottom Sheet)
@@ -1024,33 +1275,43 @@ function setupEventListeners() {
   document.getElementById('btnDeleteFromSheet')?.addEventListener('click', async () => {
     const id = document.getElementById('sheetEditingTxId')?.value;
     if (!id) return;
-    if (confirm('Delete this transaction?')) {
-      await deleteTransaction(id);
-      closeSheet();
-    }
+    if (confirm('Delete this transaction?') && await deleteTransaction(id)) closeSheet();
   });
 
   // Close when clicking modal backdrop
   document.querySelectorAll('.ios-modal-backdrop').forEach(modal => {
     modal.addEventListener('click', (e) => {
-      if (e.target === modal) {
-        modal.classList.remove('open');
-      }
+      if (e.target === modal) closeModal(modal);
     });
   });
 
   // Keyboard Shortcuts: N for new transaction, Esc to close
   window.addEventListener('keydown', (e) => {
-    if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') {
-      if (e.key === 'Escape') closeAllModals();
+    if (e.defaultPrevented || e.isComposing) return;
+    const modal = document.querySelector('.ios-modal-backdrop.open');
+    if (modal) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeModal(modal);
+      } else if (e.key === 'Tab') {
+        const controls = [...modal.querySelectorAll('button, input, select, textarea, a[href], summary, [tabindex="0"]')]
+          .filter(control => !control.disabled && control.tabIndex >= 0 && control.getClientRects().length > 0);
+        const first = controls[0];
+        const last = controls.at(-1);
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last?.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first?.focus();
+        }
+      }
       return;
     }
-    if (e.key === 'n' || e.key === 'N') {
-      e.preventDefault();
-      openSheet();
-    } else if (e.key === 'Escape') {
-      closeAllModals();
-    }
+    if (e.repeat || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || e.key !== 'n') return;
+    if (e.target.closest?.('input, select, textarea, [contenteditable]:not([contenteditable="false"]), button, a')) return;
+    e.preventDefault();
+    openSheet();
   });
 
   // Sheet Segmented Toggle (Expense vs Income)
@@ -1081,27 +1342,14 @@ function setupEventListeners() {
   const btnCurrUSD = document.getElementById('btnSheetCurrUSD');
   const btnCurrLBP = document.getElementById('btnSheetCurrLBP');
   const sheetAmtInput = document.getElementById('sheetAmount');
-  const sheetCurrSym = document.getElementById('sheetCurrSymbol');
-  const sheetCurrSuffix = document.getElementById('sheetCurrSuffix');
-  const sheetCurrInput = document.getElementById('sheetCurrencyInput');
 
   btnCurrUSD?.addEventListener('click', () => {
-    btnCurrUSD.classList.add('active');
-    btnCurrLBP.classList.remove('active');
-    sheetCurrInput.value = 'USD';
-    sheetCurrSym.textContent = '$';
-    sheetCurrSuffix.style.display = 'none';
-    updateSheetConversionHint();
+    setSheetCurrency('USD');
     haptic();
   });
 
   btnCurrLBP?.addEventListener('click', () => {
-    btnCurrLBP.classList.add('active');
-    btnCurrUSD.classList.remove('active');
-    sheetCurrInput.value = 'LBP_K';
-    sheetCurrSym.textContent = 'L.L ';
-    sheetCurrSuffix.style.display = 'inline-block';
-    updateSheetConversionHint();
+    setSheetCurrency('LBP_K');
     haptic();
   });
 
@@ -1111,7 +1359,15 @@ function setupEventListeners() {
   document.getElementById('sheetTxForm')?.addEventListener('submit', handleTxSubmit);
 
   // Set Exact Money Form (In Funds view)
-  document.getElementById('btnSubmitExactMoney')?.addEventListener('click', handleExactMoneySubmit);
+  const exactMoneyForm = document.getElementById('exactMoneyForm');
+  if (exactMoneyForm) {
+    exactMoneyForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      handleExactMoneySubmit();
+    });
+  } else {
+    document.getElementById('btnSubmitExactMoney')?.addEventListener('click', handleExactMoneySubmit);
+  }
   document.getElementById('btnQuickSetBalance')?.addEventListener('click', () => {
     switchTab('funds');
     document.getElementById('inputExactMoney')?.focus();
@@ -1121,94 +1377,97 @@ function setupEventListeners() {
   // Inflow / Income Form Submit
   document.getElementById('inflowForm')?.addEventListener('submit', handleInflowSubmit);
 
-  // Search in Daily Log
+  // History period and filters
+  document.getElementById('historyPeriod')?.addEventListener('change', e => {
+    state.historyPeriod = e.currentTarget.value;
+    resetHistoryResults();
+  });
+  document.getElementById('historyPrevious')?.addEventListener('click', () => stepHistoryMonth(-1));
+  document.getElementById('historyNext')?.addEventListener('click', () => stepHistoryMonth(1));
+  document.getElementById('historyShowMore')?.addEventListener('click', showOlderHistory);
+
   const searchInput = document.getElementById('dailySearchInput');
   const clearBtn = document.getElementById('btnClearDailySearch');
   searchInput?.addEventListener('input', () => {
     if (clearBtn) clearBtn.style.display = searchInput.value ? 'block' : 'none';
-    renderDailyGroupedList();
+    resetHistoryResults();
   });
   clearBtn?.addEventListener('click', () => {
     searchInput.value = '';
     clearBtn.style.display = 'none';
-    renderDailyGroupedList();
+    resetHistoryResults();
+    searchInput.focus();
   });
 
-  // Daily Log Type Filter
-  document.querySelectorAll('.seg-btn[data-type-filter]').forEach(btn => {
+  const historyTypeButtons = document.querySelectorAll('.seg-btn[data-type-filter]');
+  const setHistoryType = type => {
+    historyTypeButtons.forEach(btn => {
+      const active = btn.dataset.typeFilter === type;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+  };
+  historyTypeButtons.forEach(btn => {
     btn.addEventListener('click', () => {
-      document.querySelectorAll('.seg-btn[data-type-filter]').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      renderDailyGroupedList();
+      setHistoryType(btn.dataset.typeFilter);
+      resetHistoryResults();
       haptic();
     });
   });
 
   // See All button on dashboard
-  document.getElementById('btnViewAllDaily')?.addEventListener('click', () => switchTab('daily'));
+  document.getElementById('btnViewAllDaily')?.addEventListener('click', () => {
+    state.historyPeriod = null;
+    historyLimit = historyPageSize;
+    if (searchInput) searchInput.value = '';
+    if (clearBtn) clearBtn.style.display = 'none';
+    setHistoryType('all');
+    dirtyViews.add('daily');
+    switchTab('daily');
+  });
 
   // Adjust Daily Budget
   document.getElementById('btnAdjustDailyTarget')?.addEventListener('click', () => {
-    document.getElementById('settingsModal')?.classList.add('open');
-    document.getElementById('settingDailyTarget')?.focus();
+    openModal('settingsModal', 'settingDailyTarget');
   });
 
   // Reminder Modals & Permissions
-  document.getElementById('btnOpenReminderSettings')?.addEventListener('click', () => {
-    document.getElementById('reminderModal')?.classList.add('open');
-    haptic();
-  });
+  document.getElementById('btnOpenReminderSettings')?.addEventListener('click', openReminderSettings);
   document.getElementById('btnCloseReminderModal')?.addEventListener('click', () => {
-    document.getElementById('reminderModal')?.classList.remove('open');
+    closeModal(document.getElementById('reminderModal'));
   });
-  document.getElementById('btnEnableNotifications')?.addEventListener('click', requestNotificationPermission);
+  document.getElementById('btnEnableNotifications')?.addEventListener('click', openReminderSettings);
   document.getElementById('btnDismissBanner')?.addEventListener('click', () => {
-    document.getElementById('reminderBanner').style.display = 'none';
+    reminderBannerDismissed = true;
+    checkNotificationStatus();
+    document.getElementById('btnOpenReminderSettings')?.focus();
   });
 
   document.getElementById('btnSendTestNotification')?.addEventListener('click', () => {
-    sendTestNotification(1);
+    void sendTestNotification(0);
   });
 
   document.getElementById('btnSendTestNotification2')?.addEventListener('click', () => {
-    sendTestNotification(2);
+    void sendTestNotification(1);
   });
 
-  document.getElementById('btnSaveReminderSettings')?.addEventListener('click', async () => {
-    const isChecked = document.getElementById('toggleReminder')?.checked;
-    const timeVal1 = document.getElementById('reminderTimeInput')?.value || '13:00';
-    const timeVal2 = document.getElementById('reminderTime2Input')?.value || '20:30';
-
-    if (isChecked && 'Notification' in window && Notification.permission !== 'granted') {
-      await requestNotificationPermission();
-    }
-    
-    state.reminderEnabled = isChecked;
-    state.reminderTime = timeVal1;
-    state.reminderTime2 = timeVal2;
-    await saveSettings();
-    checkNotificationStatus();
-
-    document.getElementById('reminderModal')?.classList.remove('open');
-    haptic();
-  });
+  document.getElementById('btnSaveReminderSettings')?.addEventListener('click', saveReminderSettings);
 
   // Settings Modal
   document.getElementById('btnOpenSettingsModal')?.addEventListener('click', () => {
-    document.getElementById('settingsModal')?.classList.add('open');
+    openModal('settingsModal', 'btnCloseSettingsModal');
     haptic();
   });
   document.getElementById('btnCloseSettingsModal')?.addEventListener('click', () => {
-    document.getElementById('settingsModal')?.classList.remove('open');
+    closeModal(document.getElementById('settingsModal'));
   });
 
   document.getElementById('settingDailyTarget')?.addEventListener('change', async (e) => {
-    const val = parseFloat(e.target.value);
-    if (!isNaN(val) && val > 0) {
-      state.dailyBudget = val;
-      await saveSettings();
-      renderWalletMetrics();
+    const val = e.target.valueAsNumber;
+    if (Number.isFinite(val) && val > 0 && e.target.checkValidity()) {
+      await saveSettings({ dailyBudget: val });
     }
+    e.target.value = state.dailyBudget;
   });
 
   // Transaction action delegation (Edit & Delete)
@@ -1217,7 +1476,7 @@ function setupEventListeners() {
     if (delBtn) {
       e.stopPropagation();
       const id = delBtn.dataset.id;
-      if (id) {
+      if (id && confirm('Delete this transaction?')) {
         await deleteTransaction(id);
       }
       return;
@@ -1235,15 +1494,15 @@ function setupEventListeners() {
     const listRow = e.target.closest('.ios-list-row');
     if (listRow && !e.target.closest('button')) {
       const id = listRow.dataset.id;
-      if (id && id.startsWith('tx_')) {
-        openEditTx(id);
-      }
+      if (id) openEditTx(id);
     }
   });
 
   // Export JSON & CSV
-  document.getElementById('btnExportJSON')?.addEventListener('click', exportFullAnalyticsJSON);
-  document.getElementById('btnExportCSV')?.addEventListener('click', exportTransactionsCSV);
+  document.getElementById('btnExportJSON')?.addEventListener('click', () => prepareVaultExport('json'));
+  document.getElementById('btnExportCSV')?.addEventListener('click', () => prepareVaultExport('csv'));
+  document.getElementById('exportShare')?.addEventListener('click', shareVaultExport);
+  document.getElementById('exportCopy')?.addEventListener('click', copyVaultExport);
   document.getElementById('importFileInput')?.addEventListener('change', importDataJSON);
   document.getElementById('btnResetAll')?.addEventListener('click', wipeAllData);
 }
@@ -1251,199 +1510,301 @@ function setupEventListeners() {
 // ============================================================================
 // TRANSACTION OPERATIONS (WRITING TO INDEXEDDB)
 // ============================================================================
+let transactionBeingEdited;
+let transactionSheetVersion = 0;
+
+function rememberTransactionBeingEdited(transaction) {
+  transactionBeingEdited = transaction;
+  transactionSheetVersion += 1;
+}
+
+function storedTransactionMatches(expected, actual) {
+  return actual && expected && JSON.stringify(expected) === JSON.stringify(actual);
+}
+
+function staleTransaction() {
+  const error = new Error('This transaction changed in another tab. Close and reopen it before making changes.');
+  error.name = 'TransactionConflict';
+  return error;
+}
+
+function newRecordId(prefix) {
+  return prefix + (globalThis.crypto.randomUUID?.() || Array.from(globalThis.crypto.getRandomValues(new Uint32Array(4)), value => value.toString(16).padStart(8, '0')).join(''));
+}
+
+function amountInUSD(amount, currency) {
+  return currency === 'LBP_K' ? amount / (LBP_RATE / 1000) : amount;
+}
+
+function savedInputAmount(record) {
+  const rate = record.inputCurrency === 'LBP_K' ? LBP_RATE / 1000 : 1;
+  const canonicalInput = record.amount * rate;
+  const storedInput = record.inputAmount;
+  // Older records used a different multiplication order for LBP conversion.
+  if (Number.isFinite(storedInput) &&
+      Math.abs(storedInput - canonicalInput) <= Math.abs(canonicalInput) * Number.EPSILON * 4) {
+    return storedInput;
+  }
+  return canonicalInput;
+}
+
+function supportedAmount(amount) {
+  return Number.isFinite(amount) && Number.isFinite(amount * LBP_RATE);
+}
+
+function fundsSource(note, currency, amount) {
+  return note + (currency === 'LBP_K' ? ' (' + amount + 'k L.L)' : ' ($' + amount + ')');
+}
+
+function linkedInflow(transaction, balances) {
+  const linked = balances.find(balance => balance.transactionId === transaction.id);
+  if (linked || transaction.type !== 'income' || !transaction.timestamp) return linked;
+  const matches = balances.filter(balance => {
+    if (balance.transactionId || balance.isCalibration || balance.date !== transaction.date ||
+        balance.amount !== transaction.amount || Math.abs(balance.timestamp - transaction.timestamp) > 10) return false;
+    const note = transaction.note || '';
+    return balance.source === note ||
+      balance.source === fundsSource(note, transaction.inputCurrency, transaction.inputAmount);
+  });
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function writeTransactionChange(id, expected, replacement) {
+  return idbTransaction(['transactions', 'balances'], 'readwrite', (tx, finish, abort) => {
+    const transactions = tx.objectStore('transactions');
+    const balances = tx.objectStore('balances');
+    readRequests([transactions.get(id), balances.getAll()], (current, history) => {
+      if (!storedTransactionMatches(expected, current)) throw staleTransaction();
+      const inflow = linkedInflow(current, history);
+
+      if (replacement) transactions.put({ ...current, ...replacement });
+      else transactions.delete(id);
+
+      if (inflow && replacement?.type === 'income') {
+        balances.put({
+          ...inflow,
+          transactionId: id,
+          date: replacement.date,
+          amount: replacement.amount,
+          inputCurrency: replacement.inputCurrency,
+          inputAmount: replacement.inputAmount,
+          source: fundsSource(replacement.note, replacement.inputCurrency, replacement.inputAmount),
+          account: replacement.paymentMethod === current.paymentMethod ? inflow.account : replacement.paymentMethod
+        });
+      } else if (inflow) {
+        balances.delete(inflow.id);
+      }
+    }, abort);
+  });
+}
+
 async function handleTxSubmit(e) {
   e.preventDefault();
-
-  const enteredVal = parseFloat(document.getElementById('sheetAmount')?.value);
-  if (isNaN(enteredVal) || enteredVal <= 0) return;
-
-  const currMode = document.getElementById('sheetCurrencyInput')?.value || 'USD';
-  let amountUSD = enteredVal;
-  if (currMode === 'LBP_K') {
-    amountUSD = (enteredVal * 1000) / LBP_RATE;
+  if (pendingVaultActions.has('sheet')) return;
+  const sheetVersion = transactionSheetVersion;
+  const enteredVal = Number(document.getElementById('sheetAmount')?.value);
+  const currMode = document.getElementById('sheetCurrencyInput')?.value === 'LBP_K' ? 'LBP_K' : 'USD';
+  const amountUSD = amountInUSD(enteredVal, currMode);
+  if (!supportedAmount(amountUSD) || amountUSD <= 0) {
+    alert('Enter a valid positive amount.');
+    return;
   }
 
-  const type = document.getElementById('sheetTxType')?.value || 'expense';
-  const category = type === 'income' ? 'Income' : (document.getElementById('sheetSelectedCategory')?.value || 'Other');
-  const note = document.getElementById('sheetNote')?.value || category;
+  const type = document.getElementById('sheetTxType')?.value === 'income' ? 'income' : 'expense';
   const date = document.getElementById('sheetDate')?.value || getTodayISO();
-  const paymentMethod = document.getElementById('sheetPaymentMethod')?.value || 'Cash';
-  const editingId = document.getElementById('sheetEditingTxId')?.value;
-
-  if (editingId) {
-    const existingIdx = state.transactions.findIndex(t => t.id === editingId);
-    if (existingIdx !== -1) {
-      const existing = state.transactions[existingIdx];
-      const updatedRecord = {
-        ...existing,
-        type,
-        amount: amountUSD,
-        inputCurrency: currMode,
-        inputAmount: enteredVal,
-        category,
-        note,
-        date,
-        paymentMethod,
-        updatedAt: new Date().toISOString()
-      };
-
-      // 1. Write update to IndexedDB
-      await idbPut('transactions', updatedRecord);
-
-      // 2. Update memory state
-      state.transactions[existingIdx] = updatedRecord;
-      sortTransactions();
-
-      closeSheet();
-      renderAll();
-      haptic();
-      return;
-    }
+  if (!validRecordDate(date)) {
+    alert('Enter a valid transaction date.');
+    return;
   }
-
-  const now = new Date();
-  const time = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
+  const category = type === 'income' ? 'Income' : (document.getElementById('sheetSelectedCategory')?.value || 'Other');
   const record = {
-    id: 'tx_' + Date.now(),
     type,
     amount: amountUSD,
     inputCurrency: currMode,
     inputAmount: enteredVal,
     category,
-    note,
+    note: document.getElementById('sheetNote')?.value.trim() || category,
     date,
-    time,
-    timestamp: Date.now(),
-    paymentMethod,
-    createdAt: now.toISOString()
+    paymentMethod: document.getElementById('sheetPaymentMethod')?.value || 'Cash'
   };
 
-  // 1. Write to IndexedDB
-  await idbPut('transactions', record);
+  const editingId = document.getElementById('sheetEditingTxId')?.value;
+  const expected = transactionBeingEdited?.id === editingId ? transactionBeingEdited :
+    state.transactions.find(transaction => transaction.id === editingId);
+  if (expected && currMode === (expected.inputCurrency || 'USD') && enteredVal === savedInputAmount(expected)) {
+    record.amount = expected.amount;
+  }
+  const now = new Date();
+  const operation = editingId ?
+    () => writeTransactionChange(editingId, expected, { ...record, updatedAt: now.toISOString() }) :
+    () => idbTransaction(['transactions'], 'readwrite', tx => {
+      tx.objectStore('transactions').add({
+        ...record,
+        id: newRecordId('tx_'),
+        time: now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        timestamp: now.getTime(),
+        createdAt: now.toISOString()
+      });
+    });
 
-  // 2. Update memory state
-  state.transactions.unshift(record);
-  sortTransactions();
-
-  closeSheet();
-  renderAll();
-  haptic();
+  if (await commitVaultChange(operation, 'Vault could not save the transaction. Please try again.', 'sheet')) {
+    if (sheetVersion === transactionSheetVersion) closeSheet();
+    haptic();
+  }
 }
 
 async function deleteTransaction(id) {
-  await idbDelete('transactions', id);
-  state.transactions = state.transactions.filter(t => t.id !== id);
-  renderAll();
+  const sheetVersion = transactionSheetVersion;
+  const expected = transactionBeingEdited?.id === id ? transactionBeingEdited :
+    state.transactions.find(transaction => transaction.id === id);
+  if (!await commitVaultChange(() => writeTransactionChange(id, expected),
+    'Vault could not delete the transaction. Please try again.', 'sheet')) return false;
   haptic();
+  return sheetVersion === transactionSheetVersion;
 }
 
 async function handleExactMoneySubmit() {
-  const entered = parseFloat(document.getElementById('inputExactMoney')?.value);
-  const curr = document.getElementById('fundsCalibrateCurr')?.value || 'USD';
-  const note = document.getElementById('inputCalibrateNote')?.value || 'Wallet count & bank check';
-  if (isNaN(entered)) return;
+  if (pendingVaultActions.has('calibration')) return;
+  const input = document.getElementById('inputExactMoney');
+  const enteredValue = input.value;
+  const entered = Number(enteredValue);
+  const currency = document.getElementById('fundsCalibrateCurr')?.value === 'LBP_K' ? 'LBP_K' : 'USD';
+  const note = document.getElementById('inputCalibrateNote');
+  const enteredNote = note?.value;
+  const targetUSD = amountInUSD(entered, currency);
+  if (!enteredValue.trim() || !supportedAmount(targetUSD)) {
+    alert('Enter a valid exact balance.');
+    return;
+  }
 
-  const targetUSD = curr === 'LBP_K' ? (entered * 1000) / LBP_RATE : entered;
-  const current = calculateRealTimeBalance();
-  const diff = targetUSD - current;
-
-  state.baseBalance = (Number(state.baseBalance) || 0) + diff;
-  await saveSettings();
-
-  const adjustmentRecord = {
-    id: 'bal_' + Date.now(),
+  const adjustment = {
+    id: newRecordId('bal_'),
     date: getTodayISO(),
     amount: targetUSD,
-    inputCurrency: curr,
+    inputCurrency: currency,
     inputAmount: entered,
-    source: note + (curr === 'LBP_K' ? ` (${entered}k L.L)` : ` ($${entered})`),
-    account: curr === 'LBP_K' ? 'L.L Cash' : 'Vault Balance',
+    source: fundsSource(enteredNote?.trim() || 'Wallet count & bank check', currency, entered),
+    account: currency === 'LBP_K' ? 'L.L Cash' : 'Vault Balance',
     timestamp: Date.now(),
     isCalibration: true
   };
 
-  await idbPut('balances', adjustmentRecord);
-  state.adjustments.unshift(adjustmentRecord);
+  const saved = await commitVaultChange(() => idbTransaction(VAULT_STORES, 'readwrite', (tx, finish, abort) => {
+    const settings = tx.objectStore('settings');
+    readRequests([
+      settings.get('preferences'),
+      tx.objectStore('transactions').getAll()
+    ], (value, transactions) => {
+      const net = transactions.reduce((total, transaction) => {
+        const amount = Number(transaction.amount) || 0;
+        if (transaction.type === 'expense') return total - amount;
+        if (transaction.type === 'income') return total + amount;
+        return total;
+      }, 0);
+      const baseBalance = targetUSD - net;
+      if (!supportedAmount(baseBalance)) throw new Error('The adjusted balance exceeds the supported range.');
+      settings.put({ ...readPreferences(value), baseBalance });
+      tx.objectStore('balances').add(adjustment);
+    }, abort);
+  }), 'Vault could not save the exact balance. Please try again.', 'calibration');
 
-  document.getElementById('inputExactMoney').value = '';
-  document.getElementById('inputCalibrateNote').value = '';
-
-  renderAll();
-  haptic();
+  if (saved) {
+    if (input.value === enteredValue) input.value = '';
+    if (note && note.value === enteredNote) note.value = '';
+    haptic();
+  }
 }
 
 async function handleInflowSubmit(e) {
   e.preventDefault();
-  const entered = parseFloat(document.getElementById('inflowAmount')?.value);
-  const curr = document.getElementById('inflowCurrSelect')?.value || 'USD';
-  const source = document.getElementById('inflowSource')?.value;
+  if (pendingVaultActions.has('inflow')) return;
+  const input = document.getElementById('inflowAmount');
+  const enteredValue = input.value;
+  const entered = Number(enteredValue);
+  const currency = document.getElementById('inflowCurrSelect')?.value === 'LBP_K' ? 'LBP_K' : 'USD';
+  const sourceInput = document.getElementById('inflowSource');
+  const enteredSource = sourceInput?.value;
+  const source = enteredSource?.trim() || 'Income';
   const account = document.getElementById('inflowAccount')?.value || 'Cash';
-  if (isNaN(entered) || entered <= 0) return;
+  const amount = amountInUSD(entered, currency);
+  if (!supportedAmount(amount) || amount <= 0) {
+    alert('Enter a valid positive amount.');
+    return;
+  }
 
-  const amountUSD = curr === 'LBP_K' ? (entered * 1000) / LBP_RATE : entered;
   const now = new Date();
   const date = getTodayISO();
-
-  // Create Inflow Transaction
-  const txRecord = {
-    id: 'tx_' + Date.now(),
+  const transaction = {
+    id: newRecordId('tx_'),
     type: 'income',
-    amount: amountUSD,
-    inputCurrency: curr,
+    amount,
+    inputCurrency: currency,
     inputAmount: entered,
     category: 'Income',
     note: source,
     date,
     time: now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-    timestamp: Date.now(),
+    timestamp: now.getTime(),
     paymentMethod: account === 'Cash' ? 'Cash' : 'Bank Transfer',
     createdAt: now.toISOString()
   };
-
-  const adjRecord = {
-    id: 'bal_' + Date.now(),
+  const inflow = {
+    id: newRecordId('bal_'),
+    transactionId: transaction.id,
     date,
-    amount: amountUSD,
-    inputCurrency: curr,
+    amount,
+    inputCurrency: currency,
     inputAmount: entered,
-    source: source + (curr === 'LBP_K' ? ` (${entered}k L.L)` : ` ($${entered})`),
+    source: fundsSource(source, currency, entered),
     account,
-    timestamp: Date.now()
+    timestamp: now.getTime()
   };
 
-  await idbPut('transactions', txRecord);
-  await idbPut('balances', adjRecord);
+  const saved = await commitVaultChange(() => idbTransaction(['transactions', 'balances'], 'readwrite', tx => {
+    tx.objectStore('transactions').add(transaction);
+    tx.objectStore('balances').add(inflow);
+  }), 'Vault could not save the inflow. Please try again.', 'inflow');
 
-  state.transactions.unshift(txRecord);
-  state.adjustments.unshift(adjRecord);
-
-  document.getElementById('inflowAmount').value = '';
-  document.getElementById('inflowSource').value = '';
-
-  renderAll();
-  haptic();
+  if (saved) {
+    if (input.value === enteredValue) input.value = '';
+    if (sourceInput && sourceInput.value === enteredSource) sourceInput.value = '';
+    haptic();
+  }
 }
 
 // ============================================================================
 // SHEET & MODAL CONTROLS
 // ============================================================================
 function switchTab(tabId) {
+  if (!viewTabs.includes(tabId)) return;
+  const changed = state.activeTab !== tabId;
+  const previousPanel = changed ? document.getElementById(`view-${state.activeTab}`) : null;
+  const moveFocus = previousPanel?.contains(document.activeElement);
   state.activeTab = tabId;
 
   document.querySelectorAll('.tab-item:not(.center-add-tab)').forEach(b => {
-    b.classList.toggle('active', b.dataset.tab === tabId);
+    const active = b.dataset.tab === tabId;
+    b.classList.toggle('active', active);
+    if (active) b.setAttribute('aria-current', 'page');
+    else b.removeAttribute('aria-current');
   });
 
   document.querySelectorAll('.ios-view').forEach(v => {
     v.classList.toggle('active', v.id === `view-${tabId}`);
   });
 
-  if (tabId === 'dashboard') {
-    setTimeout(renderDailyChart, 50);
-  } else if (tabId === 'analytics') {
-    setTimeout(renderAnalyticsView, 50);
+  renderActiveView();
+  if (!changed) return;
+
+  if (moveFocus) {
+    const panel = document.getElementById(`view-${tabId}`);
+    const focusTarget = panel?.querySelector('h2') || panel;
+    if (focusTarget) {
+      focusTarget.tabIndex = -1;
+      focusTarget.focus({ preventScroll: true });
+    }
   }
+  window.scrollTo?.({ top: 0, behavior: 'instant' });
 }
 
 function setSheetTxType(type) {
@@ -1451,6 +1812,10 @@ function setSheetTxType(type) {
   const incomeBtn = document.getElementById('btnSheetIncome');
   const catSection = document.getElementById('sheetCategorySection');
   const typeInput = document.getElementById('sheetTxType');
+  const title = document.getElementById('sheetModalTitle');
+  if (title) title.textContent = transactionBeingEdited ? 'Edit transaction' : `Log ${type === 'income' ? 'income' : 'expense'}`;
+  expenseBtn?.setAttribute('aria-pressed', String(type !== 'income'));
+  incomeBtn?.setAttribute('aria-pressed', String(type === 'income'));
 
   if (type === 'income') {
     expenseBtn?.classList.remove('active');
@@ -1466,16 +1831,30 @@ function setSheetTxType(type) {
   haptic();
 }
 
+function setSheetCurrency(currency) {
+  const isLbp = currency === 'LBP_K';
+  const usd = document.getElementById('btnSheetCurrUSD');
+  const lbp = document.getElementById('btnSheetCurrLBP');
+  usd.classList.toggle('active', !isLbp);
+  lbp.classList.toggle('active', isLbp);
+  usd.setAttribute('aria-pressed', String(!isLbp));
+  lbp.setAttribute('aria-pressed', String(isLbp));
+  document.getElementById('sheetCurrencyInput').value = currency;
+  document.getElementById('sheetCurrSymbol').textContent = isLbp ? 'L.L ' : '$';
+  document.getElementById('sheetCurrSuffix').style.display = isLbp ? 'inline-block' : 'none';
+  updateSheetConversionHint();
+}
+
 function updateSheetConversionHint() {
   const sheetAmtInput = document.getElementById('sheetAmount');
   const sheetCurrInput = document.getElementById('sheetCurrencyInput');
   const sheetConversionHint = document.getElementById('sheetConversionHint');
   if (!sheetAmtInput || !sheetCurrInput || !sheetConversionHint) return;
 
-  const val = parseFloat(sheetAmtInput.value);
+  const val = sheetAmtInput.valueAsNumber;
   const isLbp = sheetCurrInput.value === 'LBP_K';
 
-  if (isNaN(val) || val <= 0) {
+  if (!Number.isFinite(val) || val <= 0) {
     sheetConversionHint.textContent = isLbp ? '100 = 100,000 L.L (89k = $1.00)' : 'Enter amount in USD';
     return;
   }
@@ -1491,35 +1870,23 @@ function updateSheetConversionHint() {
 }
 
 function openSheet() {
-  const form = document.getElementById('sheetTxForm');
-  if (form) form.reset();
+  if (pendingVaultActions.has('sheet') || document.querySelector('.ios-modal-backdrop.open')) return;
+  rememberTransactionBeingEdited(undefined);
+  resetSheetForm();
 
   const idInput = document.getElementById('sheetEditingTxId');
-  const modalTitle = document.getElementById('sheetModalTitle');
   const modeBadge = document.getElementById('sheetModeBadge');
   const saveBtn = document.getElementById('btnSaveTransaction');
   const deleteBtn = document.getElementById('btnDeleteFromSheet');
 
   if (idInput) idInput.value = '';
-  if (modalTitle) modalTitle.textContent = 'Log Spend';
   if (modeBadge) modeBadge.style.display = 'none';
   if (saveBtn) saveBtn.textContent = 'Save';
   if (deleteBtn) deleteBtn.style.display = 'none';
 
   setSheetTxType('expense');
 
-  // Reset currency toggle to USD
-  const btnCurrUSD = document.getElementById('btnSheetCurrUSD');
-  const btnCurrLBP = document.getElementById('btnSheetCurrLBP');
-  const sheetCurrSym = document.getElementById('sheetCurrSymbol');
-  const sheetCurrSuffix = document.getElementById('sheetCurrSuffix');
-  const sheetCurrInput = document.getElementById('sheetCurrencyInput');
-
-  btnCurrUSD?.classList.add('active');
-  btnCurrLBP?.classList.remove('active');
-  if (sheetCurrInput) sheetCurrInput.value = 'USD';
-  if (sheetCurrSym) sheetCurrSym.textContent = '$';
-  if (sheetCurrSuffix) sheetCurrSuffix.style.display = 'none';
+  setSheetCurrency('USD');
 
   selectCategoryChip('Food & Dining');
   const dateInput = document.getElementById('sheetDate');
@@ -1527,17 +1894,17 @@ function openSheet() {
 
   updateSheetConversionHint();
 
-  document.getElementById('txSheetModal')?.classList.add('open');
-  document.getElementById('sheetAmount')?.focus();
+  openModal('txSheetModal', 'sheetAmount');
   haptic();
 }
 
 function openEditTx(id) {
   const tx = state.transactions.find(t => t.id === id);
-  if (!tx) return;
+  if (!tx || pendingVaultActions.has('sheet') || document.querySelector('.ios-modal-backdrop.open')) return;
+  resetSheetForm();
+  rememberTransactionBeingEdited(tx);
 
   const idInput = document.getElementById('sheetEditingTxId');
-  const modalTitle = document.getElementById('sheetModalTitle');
   const modeBadge = document.getElementById('sheetModeBadge');
   const saveBtn = document.getElementById('btnSaveTransaction');
   const deleteBtn = document.getElementById('btnDeleteFromSheet');
@@ -1547,87 +1914,89 @@ function openEditTx(id) {
   const paymentSelect = document.getElementById('sheetPaymentMethod');
 
   if (idInput) idInput.value = tx.id;
-  if (modalTitle) modalTitle.textContent = 'Edit Log';
   if (modeBadge) modeBadge.style.display = 'inline-block';
   if (saveBtn) saveBtn.textContent = 'Update Log';
   if (deleteBtn) deleteBtn.style.display = 'block';
 
   setSheetTxType(tx.type || 'expense');
 
-  const btnCurrUSD = document.getElementById('btnSheetCurrUSD');
-  const btnCurrLBP = document.getElementById('btnSheetCurrLBP');
-  const sheetCurrSym = document.getElementById('sheetCurrSymbol');
-  const sheetCurrSuffix = document.getElementById('sheetCurrSuffix');
-  const sheetCurrInput = document.getElementById('sheetCurrencyInput');
-
-  if (tx.inputCurrency === 'LBP_K') {
-    btnCurrLBP?.classList.add('active');
-    btnCurrUSD?.classList.remove('active');
-    if (sheetCurrInput) sheetCurrInput.value = 'LBP_K';
-    if (sheetCurrSym) sheetCurrSym.textContent = 'L.L ';
-    if (sheetCurrSuffix) sheetCurrSuffix.style.display = 'inline-block';
-    if (amtInput) amtInput.value = tx.inputAmount != null ? tx.inputAmount : Math.round(((Number(tx.amount) || 0) * LBP_RATE) / 1000);
-  } else {
-    btnCurrUSD?.classList.add('active');
-    btnCurrLBP?.classList.remove('active');
-    if (sheetCurrInput) sheetCurrInput.value = 'USD';
-    if (sheetCurrSym) sheetCurrSym.textContent = '$';
-    if (sheetCurrSuffix) sheetCurrSuffix.style.display = 'none';
-    if (amtInput) amtInput.value = tx.inputAmount != null ? tx.inputAmount : (Number(tx.amount) || 0);
-  }
-
-  updateSheetConversionHint();
+  const isLbp = tx.inputCurrency === 'LBP_K';
+  if (amtInput) amtInput.value = savedInputAmount(tx);
+  setSheetCurrency(isLbp ? 'LBP_K' : 'USD');
   selectCategoryChip(tx.category || 'Food & Dining');
 
   if (noteInput) noteInput.value = tx.note || '';
   if (dateInput) dateInput.value = tx.date || getTodayISO();
-  if (paymentSelect) paymentSelect.value = tx.paymentMethod || 'Cash';
+  if (paymentSelect) {
+    const method = tx.paymentMethod || 'Cash';
+    if (![...paymentSelect.options].some(option => option.value === method)) {
+      const option = new Option(method, method);
+      option.dataset.legacy = 'true';
+      paymentSelect.add(option);
+    }
+    paymentSelect.value = method;
+  }
 
-  document.getElementById('txSheetModal')?.classList.add('open');
-  amtInput?.focus();
+  openModal('txSheetModal', 'sheetAmount');
   haptic();
 }
 
 function selectCategoryChip(catName) {
-  const container = document.getElementById('sheetCategoryPicker');
   const input = document.getElementById('sheetSelectedCategory');
-  if (!container) return;
-
-  let found = false;
-  container.querySelectorAll('.category-chip').forEach(c => {
-    const chipCat = c.dataset.cat;
-    if (chipCat === catName || (catName === 'Other' && chipCat === 'Other / Misc') || (catName === 'Other / Misc' && chipCat === 'Other')) {
-      c.classList.add('selected');
-      found = true;
-    } else {
-      c.classList.remove('selected');
-    }
-  });
-
-  if (!found) {
-    const firstChip = container.querySelector('.category-chip');
-    if (firstChip) {
-      firstChip.classList.add('selected');
-      if (input) input.value = firstChip.dataset.cat;
-    }
-  } else {
-    if (input) input.value = catName;
-  }
+  if (input) input.value = catName;
+  updateCategoryChips();
 }
 
 function closeSheet() {
-  document.getElementById('txSheetModal')?.classList.remove('open');
+  closeModal(document.getElementById('txSheetModal'));
+}
+
+function resetSheetForm() {
+  document.querySelector('#sheetPaymentMethod option[data-legacy]')?.remove();
+  document.getElementById('sheetTxForm')?.reset();
   const idInput = document.getElementById('sheetEditingTxId');
   if (idInput) idInput.value = '';
-  const form = document.getElementById('sheetTxForm');
-  if (form) form.reset();
-  const deleteBtn = document.getElementById('btnDeleteFromSheet');
-  if (deleteBtn) deleteBtn.style.display = 'none';
-  updateSheetConversionHint();
+}
+
+let modalOpener = null;
+
+function openModal(id, focusId) {
+  const modal = document.getElementById(id);
+  if (!modal || document.querySelector('.ios-modal-backdrop.open')) return;
+  modalOpener = document.activeElement;
+  if (id === 'settingsModal') {
+    const budget = document.getElementById('settingDailyTarget');
+    if (budget) budget.value = state.dailyBudget;
+  }
+  modal.classList.add('open');
+  modal.removeAttribute('aria-hidden');
+  document.querySelector('.ios-app-container')?.setAttribute('inert', '');
+  const focusTarget = document.getElementById(focusId) || modal.querySelector('button');
+  focusTarget?.focus();
+}
+
+function closeModal(modal) {
+  if (!modal?.classList.contains('open')) return;
+  modal.classList.remove('open');
+  document.querySelector('.ios-app-container')?.removeAttribute('inert');
+  if (modalOpener?.isConnected && modalOpener !== document.body) {
+    modalOpener.focus();
+  } else {
+    const nav = document.querySelector('.tab-item.active');
+    nav?.focus();
+  }
+  modal.setAttribute('aria-hidden', 'true');
+  modalOpener = null;
+
+  if (modal.id === 'txSheetModal') {
+    resetSheetForm();
+    rememberTransactionBeingEdited(undefined);
+  }
+  if (modal.id === 'settingsModal') clearVaultExport();
 }
 
 function closeAllModals() {
-  document.querySelectorAll('.ios-modal-backdrop').forEach(m => m.classList.remove('open'));
+  document.querySelectorAll('.ios-modal-backdrop.open').forEach(closeModal);
 }
 
 function escapeHTML(str) {
@@ -1643,109 +2012,267 @@ function escapeHTML(str) {
 // ============================================================================
 // DATA EXPORT (JSON & CSV FOR ANALYTICS)
 // ============================================================================
-function exportFullAnalyticsJSON() {
-  const exportPayload = {
+let preparedExport = null;
+let exportVersion = 0;
+
+function csvCell(value) {
+  let text = String(value ?? '');
+  if (typeof value === 'string' && /^[\s\uFEFF]*[=+@-]|^[\t\r\n]/.test(text)) text = "'" + text;
+  return '"' + text.replace(/"/g, '""') + '"';
+}
+
+function vaultBackupJSON({ settings, balances, transactions }) {
+  const { key, ...preferences } = settings;
+  return JSON.stringify({
     app: 'Vault Finance Engine',
     version: '2.0.0',
     exportDate: new Date().toISOString(),
-    settings: {
-      currency: state.currency,
-      baseBalance: state.baseBalance,
-      dailyBudget: state.dailyBudget,
-      reminderEnabled: state.reminderEnabled,
-      reminderTime: state.reminderTime,
-      reminderTime2: state.reminderTime2
-    },
-    balances: state.adjustments,
-    transactions: state.transactions
-  };
-
-  const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(exportPayload, null, 2));
-  downloadFile(dataStr, `vault_analytics_${getTodayISO()}.json`);
+    settings: preferences,
+    balances,
+    transactions
+  }, null, 2);
 }
 
-function exportTransactionsCSV() {
-  if (state.transactions.length === 0) {
-    alert('No transactions to export.');
-    return;
+function vaultTransactionsCSV(transactions) {
+  const headers = ['ID', 'Type', 'Amount', 'Currency', 'Category', 'Note', 'Date', 'Time', 'PaymentMethod', 'Timestamp', 'InputAmount', 'InputCurrency'];
+  const sorted = [...transactions].sort((a, b) => b.date.localeCompare(a.date) || (b.timestamp || 0) - (a.timestamp || 0));
+  const rows = sorted.map(tx => [
+    tx.id, tx.type, tx.amount, 'USD', tx.category, tx.note, tx.date, tx.time,
+    tx.paymentMethod, tx.timestamp, savedInputAmount(tx), tx.inputCurrency || 'USD'
+  ]);
+  return '\uFEFF' + [headers, ...rows].map(row => row.map(csvCell).join(',')).join('\r\n');
+}
+
+function setVaultExportStatus(message) {
+  document.getElementById('exportStatus').textContent = message;
+}
+
+function clearVaultExport() {
+  exportVersion++;
+  if (preparedExport) URL.revokeObjectURL(preparedExport.url);
+  preparedExport = null;
+  const download = document.getElementById('exportDownload');
+  download.removeAttribute('href');
+  download.removeAttribute('download');
+  document.getElementById('exportActions').hidden = true;
+  document.getElementById('exportTextOptions').open = false;
+  document.getElementById('exportText').value = '';
+  setVaultExportStatus('');
+}
+
+function shareableVaultFile(content, filename, type) {
+  if (typeof File !== 'function' || typeof navigator.share !== 'function' || typeof navigator.canShare !== 'function') return null;
+
+  // Some platforms only allow generic text MIME types in their share sheets.
+  for (const mimeType of [type, 'text/plain']) {
+    try {
+      const file = new File([content], filename, { type: mimeType });
+      if (navigator.canShare({ files: [file] })) return file;
+    } catch {
+      // Download and copy remain available when the browser rejects file sharing.
+    }
+  }
+  return null;
+}
+
+async function prepareVaultExport(format) {
+  clearVaultExport();
+  const version = exportVersion;
+  const isJSON = format === 'json';
+  setVaultExportStatus(isJSON ? 'Preparing JSON backup…' : 'Preparing transactions CSV…');
+
+  try {
+    const snapshot = await readVaultSnapshot();
+    if (version !== exportVersion) return;
+    if (!isJSON && !snapshot.transactions.length) {
+      setVaultExportStatus('No transactions to export.');
+      return;
+    }
+
+    const content = isJSON ? vaultBackupJSON(snapshot) : vaultTransactionsCSV(snapshot.transactions);
+    const prefix = isJSON ? 'vault_analytics_' : 'vault_transactions_';
+    const filename = prefix + getTodayISO() + '.' + format;
+    const type = isJSON ? 'application/json' : 'text/csv;charset=utf-8';
+    const url = URL.createObjectURL(new Blob([content], { type }));
+    const file = shareableVaultFile(content, filename, isJSON ? type : 'text/csv');
+    preparedExport = { content, url, file };
+
+    const download = document.getElementById('exportDownload');
+    download.href = url;
+    download.download = filename;
+    document.getElementById('exportShare').hidden = !file;
+    document.getElementById('exportCopy').textContent = isJSON ? 'Copy backup text' : 'Copy CSV text';
+    document.getElementById('exportText').value = content;
+    document.getElementById('exportActions').hidden = false;
+    setVaultExportStatus(filename + ' is ready.');
+  } catch (error) {
+    if (version !== exportVersion) return;
+    clearVaultExport();
+    console.error('Could not prepare Vault export:', error);
+    setVaultExportStatus('Could not prepare the export. Please try again.');
+  }
+}
+
+async function shareVaultExport() {
+  const current = preparedExport;
+  if (!current?.file) return;
+
+  const share = document.getElementById('exportShare');
+  if (share.disabled) return;
+  share.disabled = true;
+  try {
+    await navigator.share({ files: [current.file] });
+    if (preparedExport === current) setVaultExportStatus('Share completed.');
+  } catch (error) {
+    if (preparedExport === current) {
+      setVaultExportStatus(error?.name === 'AbortError'
+        ? 'Share cancelled.'
+        : 'Could not share the file. Try downloading it or copying its text.');
+    }
+  } finally {
+    share.disabled = false;
+  }
+}
+
+async function copyVaultExport() {
+  const current = preparedExport;
+  if (!current) return;
+
+  try {
+    await navigator.clipboard.writeText(current.content);
+    if (preparedExport === current) setVaultExportStatus('Export text copied.');
+  } catch {
+    if (preparedExport !== current) return;
+    document.getElementById('exportTextOptions').open = true;
+    const text = document.getElementById('exportText');
+    text.focus();
+    text.select();
+    text.setSelectionRange(0, text.value.length);
+    setVaultExportStatus('Clipboard unavailable. Copy the selected text manually.');
+  }
+}
+
+function validRecordDate(date) {
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date) || date.startsWith('0000')) return false;
+  const parsed = new Date(date + 'T00:00:00Z');
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date;
+}
+
+function isBackupObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isBackupTime(value) {
+  return typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
+}
+
+function validateBackup(data) {
+  const reject = message => { throw new Error(message); };
+  if (!isBackupObject(data) || !Array.isArray(data.transactions) ||
+      ('app' in data && data.app !== 'Vault Finance Engine')) {
+    reject('Choose a Vault JSON backup containing transactions.');
+  }
+  const balances = data.balances ?? data.adjustments ?? [];
+  const settings = data.settings ?? {};
+  if (!Array.isArray(balances) || !isBackupObject(settings)) reject('The backup settings or funds history are invalid.');
+
+  if ((settings.currency !== undefined && !['USD', 'LBP', 'EUR', 'GBP', 'AED'].includes(settings.currency)) ||
+      (settings.baseBalance !== undefined && !supportedAmount(settings.baseBalance)) ||
+      (settings.dailyBudget !== undefined && (!supportedAmount(settings.dailyBudget) || settings.dailyBudget <= 0)) ||
+      (settings.reminderEnabled !== undefined && typeof settings.reminderEnabled !== 'boolean') ||
+      (settings.reminderTime !== undefined && !isBackupTime(settings.reminderTime)) ||
+      (settings.reminderTime2 !== undefined && !isBackupTime(settings.reminderTime2))) {
+    reject('The backup contains invalid Vault settings.');
   }
 
-  const headers = ['ID', 'Type', 'Amount', 'Currency', 'Category', 'Note', 'Date', 'Time', 'PaymentMethod', 'Timestamp'];
-  const rows = state.transactions.map(tx => [
-    tx.id,
-    tx.type,
-    tx.amount,
-    state.currency,
-    `"${(tx.category || '').replace(/"/g, '""')}"`,
-    `"${(tx.note || '').replace(/"/g, '""')}"`,
-    tx.date,
-    tx.time || '',
-    tx.paymentMethod || '',
-    tx.timestamp || ''
-  ]);
+  function validateRecord(record, ids) {
+    if (!isBackupObject(record) || typeof record.id !== 'string' || !record.id.trim() || ids.has(record.id) ||
+        !validRecordDate(record.date) || !supportedAmount(record.amount) ||
+        (record.timestamp !== undefined && (!Number.isSafeInteger(record.timestamp) || record.timestamp < 0)) ||
+        (record.inputAmount !== undefined && !Number.isFinite(record.inputAmount)) ||
+        (record.inputCurrency !== undefined && !['USD', 'LBP_K'].includes(record.inputCurrency))) return false;
+    ids.add(record.id);
+    return true;
+  }
 
-  const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map(e => e.join(','))].join('\n');
-  downloadFile(csvContent, `vault_transactions_${getTodayISO()}.csv`);
+  const transactionIds = new Set();
+  const transactions = data.transactions.map((record, index) => {
+    if (!validateRecord(record, transactionIds) || record.amount <= 0 || !['income', 'expense'].includes(record.type) ||
+        [record.category, record.note, record.time, record.paymentMethod, record.createdAt, record.updatedAt]
+          .some(value => value !== undefined && typeof value !== 'string')) {
+      reject('Transaction ' + (index + 1) + ' in the backup is invalid or has a duplicate ID.');
+    }
+    return record;
+  });
+
+  const balanceIds = new Set();
+  const inflows = new Set();
+  const incomes = new Set(transactions.filter(transaction => transaction.type === 'income').map(transaction => transaction.id));
+  balances.forEach((record, index) => {
+    if (!validateRecord(record, balanceIds) ||
+        [record.source, record.account].some(value => value !== undefined && typeof value !== 'string') ||
+        (record.isCalibration !== undefined && typeof record.isCalibration !== 'boolean') ||
+        (record.transactionId !== undefined &&
+          (record.isCalibration || !incomes.has(record.transactionId) || inflows.has(record.transactionId)))) {
+      reject('Funds record ' + (index + 1) + ' in the backup is invalid or has a duplicate ID.');
+    }
+    if (record.transactionId !== undefined) inflows.add(record.transactionId);
+  });
+
+  return { transactions, balances, settings: readPreferences(settings) };
 }
 
-function downloadFile(content, fileName) {
-  const a = document.createElement('a');
-  a.setAttribute('href', content);
-  a.setAttribute('download', fileName);
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
+function replaceVaultData({ transactions, balances, settings }) {
+  return idbTransaction(VAULT_STORES, 'readwrite', tx => {
+    const transactionStore = tx.objectStore('transactions');
+    const balanceStore = tx.objectStore('balances');
+    const settingsStore = tx.objectStore('settings');
+    transactionStore.clear();
+    balanceStore.clear();
+    settingsStore.clear();
+    for (const record of transactions) transactionStore.add(record);
+    for (const record of balances) balanceStore.add(record);
+    settingsStore.add(settings);
+  });
 }
 
 async function importDataJSON(e) {
-  const file = e.target.files[0];
+  const input = e.target;
+  const file = input.files[0];
   if (!file) return;
+  input.value = '';
 
-  const reader = new FileReader();
-  reader.onload = async (event) => {
-    try {
-      const data = JSON.parse(event.target.result);
-      if (data.transactions) {
-        // Clear and rewrite IndexedDB
-        for (const tx of data.transactions) {
-          await idbPut('transactions', tx);
-        }
-        if (data.balances) {
-          for (const b of data.balances) {
-            await idbPut('balances', b);
-          }
-        }
-        if (data.settings) {
-          state.currency = data.settings.currency || state.currency;
-          state.baseBalance = data.settings.baseBalance || 0;
-          state.dailyBudget = data.settings.dailyBudget || 50;
-          if (data.settings.reminderEnabled !== undefined) state.reminderEnabled = !!data.settings.reminderEnabled;
-          if (data.settings.reminderTime) state.reminderTime = data.settings.reminderTime;
-          if (data.settings.reminderTime2) state.reminderTime2 = data.settings.reminderTime2;
-          await saveSettings();
-        }
-        await loadDataFromIndexedDB();
-        renderAll();
-        document.getElementById('settingsModal')?.classList.remove('open');
-        alert('Vault data successfully restored!');
-      }
-    } catch (err) {
-      alert('Error parsing JSON backup file.');
-    }
-  };
-  reader.readAsText(file);
+  let backup;
+  try {
+    backup = validateBackup(JSON.parse(await file.text()));
+  } catch (error) {
+    reportVaultError(error instanceof SyntaxError ? 'The selected file does not contain valid JSON.' : error.message, error);
+    return;
+  }
+
+  if (pendingVaultActions.has('replace')) return;
+  if (!confirm('Replace all current Vault transactions, funds history, and settings with this backup? The backup contains ' +
+    backup.transactions.length + ' transactions and ' + backup.balances.length + ' funds records. Export your current data first if you want to keep it.')) return;
+
+  if (await commitVaultChange(() => replaceVaultData(backup),
+    'Vault could not restore the backup. Your existing data was kept.', 'replace')) {
+    transactionBeingEdited = undefined;
+    closeAllModals();
+    document.getElementById('settingsModal')?.classList.remove('open');
+    alert('Vault backup restored.');
+  }
 }
 
 async function wipeAllData() {
-  if (confirm('Permanently wipe all records and reset all numbers to zeros? This cannot be undone.')) {
-    const tx = db.transaction(['transactions', 'balances', 'settings'], 'readwrite');
-    tx.objectStore('transactions').clear();
-    tx.objectStore('balances').clear();
-    state.transactions = [];
-    state.adjustments = [];
-    state.baseBalance = 0;
-    await saveSettings();
-    renderAll();
+  if (pendingVaultActions.has('replace')) return;
+  if (!confirm('Permanently delete all transactions and funds history and reset Vault settings? This cannot be undone.')) return;
+  if (await commitVaultChange(() => replaceVaultData({
+    transactions: [],
+    balances: [],
+    settings: DEFAULT_PREFERENCES
+  }), 'Vault could not reset your data. Your existing data was kept.', 'replace')) {
+    transactionBeingEdited = undefined;
+    closeAllModals();
     document.getElementById('settingsModal')?.classList.remove('open');
     haptic();
   }
@@ -1755,9 +2282,30 @@ async function wipeAllData() {
 // INITIALIZATION
 // ============================================================================
 async function init() {
-  localStorage.removeItem('vault_finance_data_v1');
-  await initIndexedDB();
-  await loadDataFromIndexedDB();
+  try {
+    await initIndexedDB();
+    await loadDataFromIndexedDB();
+  } catch (error) {
+    updateStorageStatus('Local storage unavailable. Reload Vault to retry.');
+    reportVaultError('Vault could not open local storage. Reload the app to try again.', error);
+    return;
+  }
+
+  if (typeof BroadcastChannel === 'function') {
+    try {
+      vaultChannel = new BroadcastChannel('vault-data');
+      vaultChannel.onmessage = event => {
+        if (event.data === 'changed') void refreshVault();
+      };
+    } catch (error) {
+      console.warn('Live Vault refresh was unavailable:', error);
+    }
+  }
+  window.addEventListener('focus', refreshVault);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') void refreshVault();
+  });
+  void checkStoragePersistence();
   registerPWA();
   setupEventListeners();
   checkNotificationStatus();
