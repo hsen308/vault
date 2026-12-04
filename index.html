@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="icon-192.png">
   <link rel="icon" type="image/svg+xml" href="icon-192.svg">
   <link rel="manifest" href="manifest.json">
-  <meta name="theme-color" content="#0d0d0d">
+  <meta name="theme-color" content="#0b1022">
 
   <script src="icons.js" defer></script>
   <script src="charts.js" defer></script>
@@ -29,13 +29,16 @@
     <header class="ios-nav-bar">
       <div class="nav-content">
         <div class="nav-brand">
-          <span class="vault-mark" aria-hidden="true"></span>
+          <svg class="vault-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <rect x="4" y="3.5" width="16" height="17" rx="2" />
+            <path d="M8 4v16m3.5-10.5h5m-5 5h5" />
+          </svg>
           <h1 class="ios-app-title">Vault</h1>
         </div>
 
         <div class="nav-actions">
           <!-- Notification Reminder Indicator / Trigger -->
-          <button id="btnOpenReminderSettings" class="ios-icon-button" type="button" aria-label="Reminder settings" title="Reminder settings">
+          <button id="btnOpenReminderSettings" class="ios-icon-button" type="button" aria-label="Reminder settings" title="Reminder settings" aria-haspopup="dialog" aria-controls="reminderModal">
             <i data-lucide="bell" id="bellIcon"></i>
           </button>
 
@@ -53,13 +56,18 @@
           </button>
 
           <!-- Primary Add Button (Desktop) -->
-          <button id="btnDesktopAdd" class="ios-primary-btn" aria-label="Log a transaction">
+          <button id="btnDesktopAdd" class="ios-primary-btn" type="button">
             <i data-lucide="plus"></i>
-            <span>Log transaction</span>
+            <span>Add transaction</span>
           </button>
         </div>
       </div>
     </header>
+
+    <div class="reminder-in-app" id="reminderInApp" hidden>
+      <p id="reminderInAppMessage" role="status"></p>
+      <button class="ios-ghost-pill" id="btnDismissInAppReminder" type="button">Dismiss</button>
+    </div>
 
     <!-- Main Views Controller -->
     <main class="ios-main-content" id="mainContent" tabindex="-1">
@@ -74,8 +82,15 @@
 
         <!-- Hero Balance Summary (Apple Wallet Style) -->
         <div class="ios-wallet-card">
+          <svg class="wallet-card-art" viewBox="0 0 320 240" aria-hidden="true" focusable="false">
+            <g class="wallet-card-art-passes" transform="rotate(-24 200 120)">
+              <rect x="83" y="27" width="205" height="136" rx="22"/>
+              <rect x="115" y="61" width="205" height="136" rx="22"/>
+              <path d="M143 87h33m-33 10h19M270 169h24"/>
+            </g>
+          </svg>
           <div class="wallet-card-header">
-            <span class="ios-caption">Available balance</span>
+            <span class="ios-caption wallet-caption"><i data-lucide="wallet"></i> Available balance</span>
             <button class="ios-link-button" id="btnQuickSetBalance">
               Set balance
             </button>
@@ -86,17 +101,15 @@
           </div>
           <div class="wallet-card-footer">
             <div class="wallet-stat">
-              <span class="ios-micro-label">Spent Today</span>
-              <span class="ios-mono-stat text-red" id="heroSpentToday">$0.00</span>
+              <span class="ios-micro-label">Spent today</span>
+              <span class="ios-mono-stat" id="heroSpentToday">$0.00</span>
             </div>
-            <div class="wallet-divider"></div>
             <div class="wallet-stat">
-              <span class="ios-micro-label">Spent This Month</span>
+              <span class="ios-micro-label">Spent this month</span>
               <span class="ios-mono-stat" id="heroSpentMonth">$0.00</span>
             </div>
-            <div class="wallet-divider"></div>
             <div class="wallet-stat">
-              <span class="ios-micro-label">Inflows</span>
+              <span class="ios-micro-label">Income this month</span>
               <span class="ios-mono-stat text-income" id="heroIncomeMonth">$0.00</span>
             </div>
           </div>
@@ -115,7 +128,7 @@
           <div class="budget-card-top">
             <div class="budget-meta">
               <h3 class="card-title">Daily spending target</h3>
-              <span class="card-subtitle" id="dailyBudgetText">Target: $50.00/day</span>
+              <span class="card-subtitle" id="dailyBudgetText">$50.00 per day</span>
             </div>
             <span class="budget-percentage" id="dailyBudgetPercentage">0%</span>
           </div>
@@ -130,18 +143,81 @@
 
         <!-- Spending Velocity & Trend Chart -->
         <div class="ios-card overview-trend">
-          <div class="ios-card-header">
+          <div class="ios-card-header trend-header">
             <div>
               <h3 class="card-title">Spending trend</h3>
+              <p class="card-subtitle trend-range-summary" id="trend-range-summary" role="status" hidden></p>
               <p class="card-subtitle" id="dailyTrendSubtitle">Daily expenses this month</p>
             </div>
-            <div class="ios-segmented-control-mini">
-              <button class="seg-btn active" data-chart="month" aria-pressed="true">Month</button>
-              <button class="seg-btn" data-chart="week" aria-pressed="false">14 Days</button>
+            <div class="ios-segmented-control-mini trend-presets" role="group" aria-label="Spending trend period">
+              <button type="button" class="seg-btn active" data-chart="month" aria-pressed="true">Month</button>
+              <button type="button" class="seg-btn" data-chart="week" aria-pressed="false">14 days</button>
+              <button type="button" class="seg-btn" data-chart="custom" aria-pressed="false"
+                aria-expanded="false" aria-controls="trend-range-editor">Custom</button>
             </div>
           </div>
+          <form class="trend-range-editor" id="trend-range-editor" aria-label="Custom spending trend period" novalidate hidden>
+            <label class="trend-range-field" for="trend-range-mode">
+              Range type
+              <select id="trend-range-mode">
+                <option value="rolling">Last N days or months</option>
+                <option value="exact">Date range</option>
+              </select>
+            </label>
+            <div class="trend-range-fields" id="trend-range-rolling">
+              <label class="trend-range-field" for="trend-range-count">
+                Last
+                <input id="trend-range-count" type="number" inputmode="numeric" min="1" step="1" value="30"
+                  aria-describedby="trend-range-error">
+              </label>
+              <label class="trend-range-field" for="trend-range-unit">
+                Unit
+                <select id="trend-range-unit">
+                  <option value="days">Days</option>
+                  <option value="months">Months</option>
+                </select>
+              </label>
+            </div>
+            <div class="trend-range-fields trend-range-dates" id="trend-range-exact" hidden>
+              <label class="trend-range-field" for="trend-range-start">
+                Start date
+                <input id="trend-range-start" type="date" aria-describedby="trend-range-error">
+              </label>
+              <label class="trend-range-field" for="trend-range-end">
+                End date
+                <input id="trend-range-end" type="date" aria-describedby="trend-range-error">
+              </label>
+            </div>
+            <p class="trend-range-error" id="trend-range-error" role="alert" hidden></p>
+            <div class="trend-range-actions">
+              <button type="button" id="trend-range-cancel">Cancel</button>
+              <button type="submit" class="trend-range-apply">Apply</button>
+            </div>
+          </form>
           <div class="ios-chart-box">
-            <canvas id="dailySpendingChart" role="img" aria-label="Daily spending bar chart" aria-describedby="dailyTrendSubtitle"></canvas>
+            <canvas id="dailySpendingChart" role="img" aria-label="Spending bar chart"
+              aria-describedby="dailyTrendSubtitle trend-range-summary"></canvas>
+          </div>
+          <div class="spending-target">
+            <p class="spending-target-actual" id="spendingTargetActual"></p>
+            <form class="spending-target-form" id="spendingTargetForm" novalidate>
+              <label for="spendingTargetAmount" id="spendingTargetLabel">Monthly target</label>
+              <div class="spending-target-controls">
+                <div class="spending-target-amount">
+                  <input type="text" id="spendingTargetAmount" inputmode="decimal" autocomplete="off"
+                    placeholder="0.00" aria-describedby="spendingTargetCurrency spendingTargetFeedback">
+                  <span id="spendingTargetCurrency">USD</span>
+                </div>
+                <button class="spending-target-save" type="submit" id="spendingTargetSave">Save</button>
+                <button class="spending-target-remove" type="button" id="spendingTargetRemove" hidden>Remove</button>
+              </div>
+              <p class="spending-target-feedback" id="spendingTargetFeedback" role="status"></p>
+            </form>
+            <div class="spending-target-progress" id="spendingTargetProgressGroup" hidden>
+              <progress id="spendingTargetProgress" max="100" value="0" aria-label="Target used"
+                aria-describedby="spendingTargetSummary"></progress>
+              <p id="spendingTargetSummary" role="status"></p>
+            </div>
           </div>
         </div>
 
@@ -223,7 +299,7 @@
         </div>
 
         <!-- Category & Type Segmented Controller -->
-        <div class="ios-segmented-control">
+        <div class="ios-segmented-control" role="group" aria-label="Transaction type filter">
           <button class="seg-btn active" data-type-filter="all" aria-pressed="true">All</button>
           <button class="seg-btn" data-type-filter="expense" aria-pressed="false">Expenses</button>
           <button class="seg-btn" data-type-filter="income" aria-pressed="false">Income</button>
@@ -254,7 +330,14 @@
         </div>
 
         <div class="ios-wallet-hero">
-          <span class="ios-caption">Available balance</span>
+          <svg class="wallet-card-art" viewBox="0 0 320 240" aria-hidden="true" focusable="false">
+            <g class="wallet-card-art-passes" transform="rotate(-24 200 120)">
+              <rect x="83" y="27" width="205" height="136" rx="22"/>
+              <rect x="115" y="61" width="205" height="136" rx="22"/>
+              <path d="M143 87h33m-33 10h19M270 169h24"/>
+            </g>
+          </svg>
+          <span class="ios-caption wallet-caption"><i data-lucide="wallet"></i> Available balance</span>
           <div class="wallet-big-value">
             <span class="currency-prefix" id="fundsCurrencyPrefix">$</span>
             <span class="number-display" id="fundsExactTotal">0.00</span>
@@ -264,7 +347,7 @@
         </div>
 
         <!-- Quick Balance Calibration (Apple Form Style) -->
-        <div class="ios-grouped-section">
+        <div class="ios-grouped-section funds-operation">
           <h3 class="grouped-title">Set exact balance</h3>
           <form id="exactMoneyForm" class="ios-form-card">
             <div class="form-row-apple">
@@ -290,7 +373,7 @@
         </div>
 
         <!-- Add Income / Cash Inflow Section -->
-        <div class="ios-grouped-section">
+        <div class="ios-grouped-section funds-operation funds-add">
           <h3 class="grouped-title">Add funds</h3>
           <form id="inflowForm" class="ios-form-card">
             <div class="form-row-apple">
@@ -389,11 +472,11 @@
         <i data-lucide="calendar"></i>
         <span>History</span>
       </button>
-      <button class="tab-item center-add-tab" id="btnMobileAdd" title="Log a transaction" aria-label="Log a transaction">
+      <button class="tab-item center-add-tab" id="btnMobileAdd" type="button" aria-label="Add transaction">
         <span class="center-add-circle">
           <i data-lucide="plus"></i>
         </span>
-        <span>Log</span>
+        <span>Add</span>
       </button>
       <button class="tab-item" data-tab="funds">
         <i data-lucide="wallet"></i>
@@ -419,12 +502,11 @@
     <div class="ios-bottom-sheet" id="sheetContainer">
       <div class="sheet-header">
         <div class="sheet-header-title-wrap">
-          <span class="sheet-mode-badge" id="sheetModeBadge" style="display: none;">EDIT</span>
           <h3 class="sheet-title" id="sheetModalTitle">Log expense</h3>
         </div>
-        <div class="sheet-segmented-toggle">
-          <button type="button" class="sheet-seg-btn active" id="btnSheetExpense">Expense</button>
-          <button type="button" class="sheet-seg-btn" id="btnSheetIncome">Income</button>
+        <div class="sheet-segmented-toggle" role="group" aria-label="Transaction type">
+          <button type="button" class="sheet-seg-btn active" id="btnSheetExpense" aria-pressed="true">Expense</button>
+          <button type="button" class="sheet-seg-btn" id="btnSheetIncome" aria-pressed="false">Income</button>
         </div>
         <button type="button" class="sheet-close-btn" id="btnCloseSheet" aria-label="Close transaction dialog">&times;</button>
       </div>
@@ -434,69 +516,68 @@
         <input type="hidden" id="sheetTxType" value="expense">
         <input type="hidden" id="sheetCurrencyInput" value="USD">
 
-        <!-- Currency Selector: USD ($) vs LBP (k) -->
-        <div class="sheet-currency-segmented">
-          <button type="button" class="sheet-curr-pill active" id="btnSheetCurrUSD" data-curr="USD">
-            USD ($)
-          </button>
-          <button type="button" class="sheet-curr-pill" id="btnSheetCurrLBP" data-curr="LBP_K">
-            LBP (k) <span class="curr-rate-badge">89k/$</span>
-          </button>
-        </div>
-
-        <!-- Tactile Big Number Amount Input -->
-        <div class="sheet-amount-container">
-          <span class="sheet-currency-symbol" id="sheetCurrSymbol">$</span>
-          <input type="number" id="sheetAmount" class="sheet-amount-input" placeholder="0" step="any" min="0.001" required inputmode="decimal" aria-label="Transaction amount" aria-describedby="sheetConversionHint">
-          <span class="sheet-currency-suffix" id="sheetCurrSuffix" style="display: none;">k L.L</span>
-        </div>
-
-        <!-- Live Conversion Hint -->
-        <div class="sheet-conversion-hint" id="sheetConversionHint">
-          Enter amount in USD
-        </div>
-
-        <!-- Clean Categories Horizontal Scroll / Grid -->
-        <div class="sheet-section" id="sheetCategorySection">
-          <span class="sheet-section-label">Category</span>
-          <div class="apple-category-chips" id="sheetCategoryPicker">
-            <!-- Injected via JS with crisp Lucide icons -->
+        <div class="sheet-entry">
+          <div class="sheet-entry-header">
+            <label class="sheet-section-label" for="sheetAmount">Amount</label>
+            <div class="sheet-currency-segmented" role="group" aria-label="Transaction currency">
+              <button type="button" class="sheet-curr-pill active" id="btnSheetCurrUSD" data-curr="USD" aria-pressed="true">USD ($)</button>
+              <button type="button" class="sheet-curr-pill" id="btnSheetCurrLBP" data-curr="LBP_K" aria-pressed="false">LBP (k)</button>
+            </div>
           </div>
-          <input type="hidden" id="sheetSelectedCategory" value="Food & Dining">
+          <div class="sheet-amount-container">
+            <span class="sheet-currency-symbol" id="sheetCurrSymbol" aria-hidden="true">$</span>
+            <input type="number" id="sheetAmount" class="sheet-amount-input" placeholder="0" step="any" min="0.001" required inputmode="decimal" aria-describedby="sheetConversionHint">
+            <span class="sheet-currency-suffix" id="sheetCurrSuffix" style="display: none;" aria-hidden="true">k L.L</span>
+          </div>
+          <div class="sheet-conversion-hint" id="sheetConversionHint"></div>
         </div>
+
+        <details class="sheet-details sheet-category-details" id="sheetCategorySection">
+          <summary><span class="sheet-section-label">Category</span><strong id="sheetCategorySummary">Food &amp; Dining</strong></summary>
+          <input type="hidden" id="sheetSelectedCategory" value="Food &amp; Dining">
+          <div class="apple-category-chips" id="sheetCategoryPicker" role="group" aria-label="Expense categories">
+            <!-- Rendered by the transaction form -->
+          </div>
+        </details>
 
         <!-- Note Input with Quick Tag Pills (Clean Icons, No Emojis) -->
         <div class="sheet-section">
-          <label class="sheet-section-label" for="sheetNote">Description</label>
-          <input type="text" id="sheetNote" class="apple-sheet-input" placeholder="What was this for?" autocomplete="off" required>
-          
-          <div class="apple-quick-tags" id="sheetQuickTags">
-            <button type="button" class="apple-tag" data-tag="Coffee"><i data-lucide="coffee"></i> Coffee</button>
-            <button type="button" class="apple-tag" data-tag="Lunch"><i data-lucide="utensils"></i> Lunch</button>
-            <button type="button" class="apple-tag" data-tag="Groceries"><i data-lucide="shopping-cart"></i> Groceries</button>
-            <button type="button" class="apple-tag" data-tag="Fuel"><i data-lucide="fuel"></i> Fuel</button>
-            <button type="button" class="apple-tag" data-tag="Dinner"><i data-lucide="soup"></i> Dinner</button>
-            <button type="button" class="apple-tag" data-tag="Uber"><i data-lucide="car"></i> Uber</button>
-            <button type="button" class="apple-tag" data-tag="Subscription"><i data-lucide="credit-card"></i> Subscription</button>
-          </div>
+          <label class="sheet-section-label" for="sheetNote">Description (optional)</label>
+          <input type="text" id="sheetNote" class="apple-sheet-input" autocomplete="off">
+
+          <details class="sheet-details sheet-quick-tags" id="sheetQuickTags">
+            <summary>Common descriptions</summary>
+            <div class="apple-quick-tags">
+              <button type="button" class="apple-tag" data-tag="Coffee"><i data-lucide="coffee"></i> Coffee</button>
+              <button type="button" class="apple-tag" data-tag="Lunch"><i data-lucide="utensils"></i> Lunch</button>
+              <button type="button" class="apple-tag" data-tag="Groceries"><i data-lucide="shopping-cart"></i> Groceries</button>
+              <button type="button" class="apple-tag" data-tag="Fuel"><i data-lucide="fuel"></i> Fuel</button>
+              <button type="button" class="apple-tag" data-tag="Dinner"><i data-lucide="soup"></i> Dinner</button>
+              <button type="button" class="apple-tag" data-tag="Uber"><i data-lucide="car"></i> Uber</button>
+              <button type="button" class="apple-tag" data-tag="Subscription"><i data-lucide="credit-card"></i> Subscription</button>
+            </div>
+          </details>
         </div>
 
         <!-- Date & Payment Method -->
-        <div class="sheet-row-2">
-          <div class="sheet-col">
-            <label class="sheet-section-label" for="sheetDate">Date</label>
-            <input type="date" id="sheetDate" class="apple-sheet-input">
+        <details class="sheet-details" id="sheetDetails">
+          <summary><span id="sheetDetailsSummary">Date and payment</span></summary>
+          <div class="sheet-row-2">
+            <div class="sheet-col">
+              <label class="sheet-section-label" for="sheetDate">Date</label>
+              <input type="date" id="sheetDate" class="apple-sheet-input">
+            </div>
+            <div class="sheet-col">
+              <label class="sheet-section-label" for="sheetPaymentMethod">Payment</label>
+              <select id="sheetPaymentMethod" class="apple-select">
+                <option value="Cash">Cash</option>
+                <option value="Card">Card</option>
+                <option value="Bank Transfer">Bank Transfer</option>
+                <option value="Digital Wallet">Digital Wallet</option>
+              </select>
+            </div>
           </div>
-          <div class="sheet-col">
-            <label class="sheet-section-label" for="sheetPaymentMethod">Payment</label>
-            <select id="sheetPaymentMethod" class="apple-select">
-              <option value="Cash">Cash</option>
-              <option value="Card">Card</option>
-              <option value="Bank Transfer">Bank Transfer</option>
-              <option value="Digital Wallet">Digital Wallet</option>
-            </select>
-          </div>
-        </div>
+        </details>
 
         <!-- Save & Delete Buttons -->
         <div class="sheet-footer">
@@ -523,7 +604,7 @@
 
       <div class="dialog-body">
         <p class="dialog-description">
-          Reminders use your device’s local time. Keep Vault open to receive them.
+          Vault checks these times while it’s open. Times use your device’s local clock.
         </p>
 
         <div class="dialog-row">
@@ -549,18 +630,20 @@
           </div>
           <input type="time" id="reminderTime2Input" class="ios-time-picker" value="20:30">
         </div>
-        <p class="dialog-description" id="reminderStatus" role="status"></p>
-
         <div class="dialog-actions">
-          <button id="btnSendTestNotification" class="ios-secondary-btn" type="button" title="Test Midday Alert">
-            Test Midday
-          </button>
-          <button id="btnSendTestNotification2" class="ios-secondary-btn" type="button" title="Test Evening Alert">
-            Test Evening
+          <button id="btnSendTestNotification" class="ios-secondary-btn" type="button">
+            Test notification
           </button>
           <button id="btnSaveReminderSettings" class="ios-primary-btn" type="button">
-            Save Settings
+            Save settings
           </button>
+        </div>
+        <p class="dialog-description" id="reminderStatus" role="status"></p>
+
+        <div class="reminder-closed-help">
+          <h4>When Vault is closed</h4>
+          <p>Set two alarms in your phone’s Clock app for <strong id="reminderAlarmTimes">13:00 and 20:30</strong>. Set each alarm to repeat every day.</p>
+          <a href="https://support.apple.com/en-us/118444" target="_blank" rel="noopener noreferrer">iPhone alarm instructions</a>
         </div>
       </div>
     </div>

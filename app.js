@@ -11,21 +11,33 @@ const DB_VERSION = 1;
 const LBP_RATE = 89000; // Fixed conversion used for entry and display.
 
 const CATEGORIES = [
-  { id: 'Food & Dining', name: 'Food & Dining', icon: 'utensils', color: '#82b4ff' },
-  { id: 'Groceries', name: 'Groceries', icon: 'shopping-cart', color: '#dedede' },
-  { id: 'Transport & Fuel', name: 'Transport & Fuel', icon: 'fuel', color: '#5288d7' },
-  { id: 'Shopping', name: 'Shopping & Gear', icon: 'shopping-bag', color: '#ababab' },
-  { id: 'Bills & Utilities', name: 'Bills & Utilities', icon: 'zap', color: '#bad4ff' },
-  { id: 'Entertainment', name: 'Entertainment', icon: 'film', color: '#777777' },
-  { id: 'Health & Gym', name: 'Health & Gym', icon: 'dumbbell', color: '#3a6bb2' },
-  { id: 'Work & Tools', name: 'Work & Tools', icon: 'laptop', color: '#f4f4f4' },
-  { id: 'Travel & Trips', name: 'Travel & Trips', icon: 'plane', color: '#95a9c5' },
-  { id: 'Other', name: 'Other / Misc', icon: 'layers', color: '#a6a6a6' }
+  { id: 'Food & Dining', name: 'Food & Dining', icon: 'utensils', color: '#ff626a' },
+  { id: 'Groceries', name: 'Groceries', icon: 'shopping-cart', color: '#61df79' },
+  { id: 'Transport & Fuel', name: 'Transport & Fuel', icon: 'fuel', color: '#ff974d' },
+  { id: 'Shopping', name: 'Shopping & Gear', icon: 'shopping-bag', color: '#b777ff' },
+  { id: 'Bills & Utilities', name: 'Bills & Utilities', icon: 'zap', color: '#ffcf46' },
+  { id: 'Entertainment', name: 'Entertainment', icon: 'film', color: '#ff66d4' },
+  { id: 'Health & Gym', name: 'Health & Gym', icon: 'dumbbell', color: '#30d9b3' },
+  { id: 'Work & Tools', name: 'Work & Tools', icon: 'laptop', color: '#6295ff' },
+  { id: 'Travel & Trips', name: 'Travel & Trips', icon: 'plane', color: '#46d4ff' },
+  { id: 'Other', name: 'Other / Misc', icon: 'layers', color: '#bedf53' }
 ];
+
+const UNKNOWN_CATEGORY = { icon: 'layers', color: '#a6a6a6' };
+const INCOME_CATEGORY = { icon: 'arrow-down-left', color: 'var(--income)' };
+
+function findCategory(value) {
+  return CATEGORIES.find(category => category.id === value || category.name === value);
+}
 
 const CURRENCIES = {
   USD: { symbol: '$', code: 'USD' },
   LBP: { symbol: 'L.L ', code: 'LBP' }
+};
+
+const SPENDING_TARGETS = {
+  month: { preference: 'monthlySpendingTarget', label: 'Monthly target' },
+  week: { preference: 'fortnightSpendingTarget', label: '14-day target' }
 };
 
 // ============================================================================
@@ -35,6 +47,10 @@ let state = {
   currency: 'USD',
   baseBalance: 0.00,
   dailyBudget: 50.00,
+  monthlySpendingTarget: null,
+  fortnightSpendingTarget: null,
+  customSpendingTargets: {},
+  customTrendRange: null,
   activeTab: 'dashboard',
   historyPeriod: null,
   chartRange: 'month',
@@ -68,6 +84,11 @@ const DEFAULT_PREFERENCES = {
   currency: 'USD',
   baseBalance: 0,
   dailyBudget: 50,
+  monthlySpendingTarget: null,
+  fortnightSpendingTarget: null,
+  customSpendingTargets: {},
+  customTrendRange: null,
+  chartRange: 'month',
   reminderEnabled: false,
   reminderTime: '13:00',
   reminderTime2: '20:30'
@@ -140,6 +161,17 @@ function readPreferences(value) {
   const dailyBudget = Number(value?.dailyBudget);
   if (supportedAmount(baseBalance)) settings.baseBalance = baseBalance;
   if (supportedAmount(dailyBudget) && dailyBudget > 0) settings.dailyBudget = dailyBudget;
+  for (const { preference } of Object.values(SPENDING_TARGETS)) {
+    const amount = value?.[preference];
+    if (supportedAmount(amount) && amount > 0) settings[preference] = amount;
+  }
+  settings.customTrendRange = readCustomTrendRange(value?.customTrendRange);
+  settings.customSpendingTargets = isBackupObject(value?.customSpendingTargets)
+    ? Object.fromEntries(Object.entries(value.customSpendingTargets).filter(validCustomTarget))
+    : {};
+  if (value?.chartRange === 'week' || (value?.chartRange === 'custom' && settings.customTrendRange)) {
+    settings.chartRange = value.chartRange;
+  }
   settings.reminderEnabled = Boolean(value?.reminderEnabled);
   if (isBackupTime(value?.reminderTime)) settings.reminderTime = value.reminderTime;
   if (isBackupTime(value?.reminderTime2)) settings.reminderTime2 = value.reminderTime2;
@@ -251,7 +283,8 @@ async function saveSettings(changes) {
   return commitVaultChange(() => idbTransaction(['settings'], 'readwrite', (tx, finish, abort) => {
     const store = tx.objectStore('settings');
     readRequests([store.get('preferences')], value => {
-      store.put({ ...readPreferences(value), ...changes });
+      const preferences = readPreferences(value);
+      store.put({ ...preferences, ...(typeof changes === 'function' ? changes(preferences) : changes) });
     }, abort);
   }), 'Vault could not save the settings. Please try again.');
 }
@@ -332,28 +365,43 @@ const REMINDER_SLOTS = [
   { key: 'reminderTime', title: 'Vault midday reminder' },
   { key: 'reminderTime2', title: 'Vault evening reminder' }
 ];
+const REMINDER_CHECK_INTERVAL = 30_000;
+const REMINDER_GRACE_MINUTES = 10;
+const REMINDER_WORKER_WAIT = 2_000;
+const REMINDER_DISPLAY_WAIT = 2_000;
 let reminderInterval = null;
 let reminderBannerDismissed = false;
 
+function isAppleMobileDevice() {
+  return /iPhone|iPad|iPod/.test(navigator.userAgent || '') ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+
 function getNotificationPermission() {
+  if (isAppleMobileDevice() && !navigator.standalone &&
+      !window.matchMedia?.('(display-mode: standalone)').matches) return 'home-screen-required';
   return typeof Notification === 'undefined' ? 'unsupported' : Notification.permission;
 }
 
 function checkNotificationStatus() {
-  const permission = getNotificationPermission();
-  const active = permission === 'granted' && state.reminderEnabled;
-  document.getElementById('btnOpenReminderSettings')?.classList.toggle('active-bell', active);
+  const bell = document.getElementById('btnOpenReminderSettings');
+  bell?.classList.toggle('active-bell', state.reminderEnabled);
+  const bellLabel = state.reminderEnabled ? 'Reminder settings, daily reminders on' : 'Reminder settings';
+  bell?.setAttribute('title', bellLabel);
+  bell?.setAttribute('aria-label', bellLabel);
   const banner = document.getElementById('reminderBanner');
   if (banner) {
-    banner.hidden = reminderBannerDismissed || state.reminderEnabled || permission !== 'default';
+    banner.hidden = reminderBannerDismissed || state.reminderEnabled;
   }
-  if (!active) {
-    clearInterval(reminderInterval);
+  if (!state.reminderEnabled) {
+    if (reminderInterval !== null) clearInterval(reminderInterval);
     reminderInterval = null;
+    const alert = document.getElementById('reminderInApp');
+    if (alert) alert.hidden = true;
     return;
   }
   if (reminderInterval === null) {
-    reminderInterval = setInterval(checkAndTriggerScheduledReminders, 30_000);
+    reminderInterval = setInterval(checkAndTriggerScheduledReminders, REMINDER_CHECK_INTERVAL);
   }
   void checkAndTriggerScheduledReminders();
 }
@@ -364,47 +412,100 @@ function setReminderStatus(message) {
 }
 
 function notificationPermissionMessage(permission) {
-  if (permission === 'unsupported') return 'Notifications are unavailable in this browser or window.';
-  if (permission === 'denied') return 'Notifications are blocked. Allow them in your browser settings and try again.';
-  return 'Allow notifications when your browser asks, then try again.';
+  if (permission === 'home-screen-required') {
+    return 'For system alerts on iPhone or iPad, use Share → Add to Home Screen, open Vault from its icon, then tap Test notification. Reminders can appear inside Vault while it’s open.';
+  }
+  if (permission === 'unsupported') {
+    return 'System alerts are unavailable here. Reminders can appear inside Vault while it’s open.';
+  }
+  if (permission === 'denied') {
+    const settings = isAppleMobileDevice() ? 'Settings → Notifications → Vault' : 'your browser’s site settings';
+    return `System alerts are blocked. Allow them in ${settings}, then try again. Reminders can appear inside Vault while it’s open.`;
+  }
+  if (permission === 'granted') return 'System alerts are allowed.';
+  return 'Tap Test notification to allow and try a system alert.';
 }
 
-async function ensureNotificationPermission() {
-  let permission = getNotificationPermission();
+function reminderMessage() {
+  const spentToday = getSpentToday();
+  return spentToday > 0
+    ? `You’ve logged ${formatMoney(spentToday)} in spending today. Add any purchases you missed.`
+    : 'Remember to log today’s spending in Vault.';
+}
+
+async function getReminderWorker() {
+  const workers = navigator.serviceWorker;
+  if (!workers) return null;
+  const registration = await workers.getRegistration();
+  if (registration?.active) return registration;
+
+  let timeout;
   try {
-    if (permission === 'default') permission = await Notification.requestPermission();
-  } catch (error) {
-    console.warn('Could not request notification permission:', error);
+    return await Promise.race([
+      workers.ready,
+      new Promise(resolve => { timeout = setTimeout(() => resolve(null), REMINDER_WORKER_WAIT); })
+    ]);
+  } finally {
+    clearTimeout(timeout);
   }
-  checkNotificationStatus();
-  if (permission !== 'granted') setReminderStatus(notificationPermissionMessage(permission));
-  return permission === 'granted';
 }
 
 async function sendReminderNotification(index, test = false) {
   if (getNotificationPermission() !== 'granted') throw new Error('Notification permission is unavailable.');
-  const { title } = REMINDER_SLOTS[index];
-  const spentToday = getSpentToday();
-  const body = spentToday > 0
-    ? `You’ve logged ${formatMoney(spentToday)} in spending today. Add any purchases you missed.`
-    : 'Remember to log today’s spending in Vault.';
-  const options = { body, icon: './icon-192.svg', tag: `vault-${test ? 'test' : 'daily'}-reminder-${index + 1}` };
-  const registration = await navigator.serviceWorker?.getRegistration();
-  if (registration?.active) {
-    await registration.showNotification(test ? title + ' (test)' : title, options);
-  } else {
-    new Notification(test ? title + ' (test)' : title, options);
+  const title = test ? 'Vault test notification' : REMINDER_SLOTS[index].title;
+  const options = {
+    body: test ? 'This is a test of Vault’s system notifications.' : reminderMessage(),
+    icon: './icon-192.png',
+    tag: test ? 'vault-test-reminder' : `vault-daily-reminder-${index + 1}`
+  };
+  try {
+    const registration = await getReminderWorker();
+    if (registration?.active) {
+      await registration.showNotification(title, options);
+      return;
+    }
+  } catch (error) {
+    console.warn('Service worker could not send a reminder:', error);
   }
+  if (isAppleMobileDevice()) throw new Error('A service worker is required for system alerts on iPhone and iPad.');
+  const notification = new Notification(title, options);
+  notification.onclick = () => {
+    window.focus();
+    notification.close();
+  };
+  await new Promise((resolve, reject) => {
+    const failed = () => reject(new Error('The browser could not display the notification.'));
+    const timeout = setTimeout(failed, REMINDER_DISPLAY_WAIT);
+    notification.onshow = () => {
+      clearTimeout(timeout);
+      resolve();
+    };
+    notification.onerror = () => {
+      clearTimeout(timeout);
+      failed();
+    };
+  });
 }
 
-async function sendTestNotification(index) {
-  if (!await ensureNotificationPermission()) return;
+async function sendTestNotification(event) {
+  const button = event.currentTarget;
+  if (button.disabled) return;
+  button.disabled = true;
+  setReminderStatus('Testing system notifications…');
   try {
-    await sendReminderNotification(index, true);
-    setReminderStatus('Test notification sent.');
+    let permission = getNotificationPermission();
+    if (permission === 'default') permission = await Notification.requestPermission();
+    if (permission !== 'granted') {
+      setReminderStatus(notificationPermissionMessage(permission));
+      return;
+    }
+    await sendReminderNotification(0, true);
+    setReminderStatus('Test notification sent. Check your device’s notification center.');
   } catch (error) {
     console.warn('Could not send test notification:', error);
-    setReminderStatus('Vault could not send the test notification. Try again from your installed app or browser.');
+    setReminderStatus('Vault could not send a system alert. You can still use in-app reminders while Vault is open.');
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -412,7 +513,13 @@ function reminderIsDue(time, now) {
   if (!isBackupTime(time)) return false;
   const [hours, minutes] = time.split(':').map(Number);
   const difference = now.getHours() * 60 + now.getMinutes() - (hours * 60 + minutes);
-  return difference >= 0 && difference <= 1;
+  return difference >= 0 && difference < REMINDER_GRACE_MINUTES;
+}
+
+function showInAppReminder() {
+  const alert = document.getElementById('reminderInApp');
+  alert.hidden = false;
+  document.getElementById('reminderInAppMessage').textContent = `Daily reminder. ${reminderMessage()}`;
 }
 
 async function deliverScheduledReminder(slot, index, now) {
@@ -430,21 +537,31 @@ async function deliverScheduledReminder(slot, index, now) {
   });
   if (!claimed) return;
 
-  try {
-    await sendReminderNotification(index);
-  } catch (error) {
-    await idbTransaction(['settings'], 'readwrite', (tx, finish, abort) => {
-      const store = tx.objectStore('settings');
-      readRequests([store.get(key)], delivery => {
-        if (delivery?.token === token) store.delete(key);
-      }, abort);
-    });
-    throw error;
+  if (document.visibilityState === 'visible' && getNotificationPermission() === 'granted') {
+    try {
+      await sendReminderNotification(index);
+      return;
+    } catch (error) {
+      console.warn('Could not send scheduled system alert:', error);
+    }
   }
+
+  if (document.visibilityState === 'visible') {
+    showInAppReminder();
+    return;
+  }
+
+  // A tab can lose visibility while it is claiming or attempting delivery.
+  await idbTransaction(['settings'], 'readwrite', (tx, finish, abort) => {
+    const store = tx.objectStore('settings');
+    readRequests([store.get(key)], delivery => {
+      if (delivery?.token === token) store.delete(key);
+    }, abort);
+  });
 }
 
 async function checkAndTriggerScheduledReminders() {
-  if (!state.reminderEnabled || getNotificationPermission() !== 'granted') return;
+  if (!state.reminderEnabled || document.visibilityState !== 'visible') return;
   const now = new Date();
   await Promise.all(REMINDER_SLOTS.map(async (slot, index) => {
     if (!reminderIsDue(state[slot.key], now)) return;
@@ -456,13 +573,23 @@ async function checkAndTriggerScheduledReminders() {
   }));
 }
 
+function updateReminderAlarmTimes() {
+  const first = document.getElementById('reminderTimeInput').value;
+  const second = document.getElementById('reminderTime2Input').value;
+  const times = document.getElementById('reminderAlarmTimes');
+  if (times) {
+    times.textContent = [isBackupTime(first) ? first : state.reminderTime,
+      isBackupTime(second) ? second : state.reminderTime2].join(' and ');
+  }
+}
+
 function openReminderSettings() {
   if (document.querySelector('.ios-modal-backdrop.open')) return;
   document.getElementById('toggleReminder').checked = state.reminderEnabled;
   document.getElementById('reminderTimeInput').value = state.reminderTime;
   document.getElementById('reminderTime2Input').value = state.reminderTime2;
-  const permission = getNotificationPermission();
-  setReminderStatus(permission === 'denied' || permission === 'unsupported' ? notificationPermissionMessage(permission) : '');
+  updateReminderAlarmTimes();
+  setReminderStatus(notificationPermissionMessage(getNotificationPermission()));
   openModal('reminderModal', 'toggleReminder');
   haptic();
 }
@@ -480,9 +607,8 @@ async function saveReminderSettings() {
 
   button.disabled = true;
   try {
-    if (reminderEnabled && !await ensureNotificationPermission()) return;
     if (await saveSettings({ reminderEnabled, reminderTime, reminderTime2 })) {
-      setReminderStatus(reminderEnabled ? 'Reminder settings saved.' : 'Reminders turned off.');
+      setReminderStatus(reminderEnabled ? 'Reminder settings saved. Vault will check these times while it’s open.' : 'Reminders turned off.');
     } else {
       setReminderStatus('Vault could not save your reminder settings.');
     }
@@ -555,7 +681,7 @@ function renderWalletMetrics() {
 
   const heroFundsLBP = document.getElementById('heroTotalFundsLBP');
   if (heroFundsLBP) {
-    heroFundsLBP.textContent = `≈ ${formatMoney(totalFunds, state.currency === 'LBP' ? 'USD' : 'LBP')} (89,000/$)`;
+    heroFundsLBP.textContent = `≈ ${formatMoney(totalFunds, state.currency === 'LBP' ? 'USD' : 'LBP')}`;
   }
 
   const heroToday = document.getElementById('heroSpentToday');
@@ -570,7 +696,7 @@ function renderWalletMetrics() {
   // Daily target progress
   const target = state.dailyBudget || 50;
   const budgetText = document.getElementById('dailyBudgetText');
-  if (budgetText) budgetText.textContent = `Target: ${formatMoney(target)}/day`;
+  if (budgetText) budgetText.textContent = `${formatMoney(target)} per day`;
 
   const pct = Math.round((spentToday / target) * 100);
   const delta = spentToday - target;
@@ -593,37 +719,314 @@ function renderWalletMetrics() {
   }
 }
 
+const spendingTargetDrafts = new Map();
+const spendingTargetMessages = new Map();
+const pendingSpendingTargets = new Set();
+let spendingTrendTotal = 0;
+
+const TREND_DAY_MS = 86400000;
+const FIRST_TREND_DAY = Date.parse('0001-01-01T00:00:00Z');
+const TREND_DATE_LABEL = new Intl.DateTimeFormat('en-US', {
+  month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC'
+});
+const TREND_BUCKET_LABEL = new Intl.DateTimeFormat('en-US', {
+  month: 'short', day: 'numeric', timeZone: 'UTC'
+});
+
+function readCustomTrendRange(value) {
+  if (value?.unit === 'days' && Number.isSafeInteger(value.count) && value.count >= 1 && value.count <= 3652059) {
+    return { unit: 'days', count: value.count };
+  }
+  if (value?.unit === 'months' && Number.isSafeInteger(value.count) && value.count >= 1 && value.count <= 119987) {
+    return { unit: 'months', count: value.count };
+  }
+  if (value?.unit === 'dates' && validRecordDate(value.start) && validRecordDate(value.end) && value.start <= value.end) {
+    return { unit: 'dates', start: value.start, end: value.end };
+  }
+  return null;
+}
+
+function customTrendKey(range) {
+  return range.unit === 'dates' ? `dates:${range.start}:${range.end}` : `${range.unit}:${range.count}`;
+}
+
+function validCustomTarget([key, target]) {
+  if (!supportedAmount(target) || target <= 0) return false;
+  const [unit, first, end] = key.split(':');
+  const range = readCustomTrendRange({ unit, count: Number(first), start: first, end });
+  return range !== null && key === customTrendKey(range);
+}
+
+function trendDay(date) {
+  // Treat each local date as a civil day so daylight-saving changes cannot shift buckets.
+  return Date.parse(date + 'T00:00:00Z');
+}
+
+function trendISO(day) {
+  return new Date(day).toISOString().slice(0, 10);
+}
+
+function spendingTrendBounds(preset, range, today) {
+  const end = trendDay(today);
+  if (preset === 'week') return { start: Math.max(FIRST_TREND_DAY, end - 13 * TREND_DAY_MS), end };
+  if (preset === 'month' || !range) {
+    const lastDay = new Date(end);
+    lastDay.setUTCMonth(lastDay.getUTCMonth() + 1, 0);
+    return { start: trendDay(today.slice(0, 7) + '-01'), end: lastDay.getTime() };
+  }
+  if (range.unit === 'dates') return { start: trendDay(range.start), end: trendDay(range.end) };
+  if (range.unit === 'days') return { start: end - (range.count - 1) * TREND_DAY_MS, end };
+
+  const first = new Date(end);
+  const dayOfMonth = first.getUTCDate();
+  first.setUTCMonth(first.getUTCMonth() - range.count + 1, 0);
+  first.setUTCDate(Math.min(dayOfMonth, first.getUTCDate()));
+  return { start: first.getTime(), end };
+}
+
+function formatTrendDates(start, end) {
+  if (start === end) return TREND_DATE_LABEL.format(start);
+  return TREND_DATE_LABEL.formatRange?.(start, end)
+    ?? `${TREND_DATE_LABEL.format(start)} – ${TREND_DATE_LABEL.format(end)}`;
+}
+
+function spendingTrendData(bounds, transactions, preset) {
+  const { start, end } = bounds;
+  const days = (end - start) / TREND_DAY_MS + 1;
+  const bucketDays = days <= 31 ? 1 : 7 * Math.ceil(days / (31 * 7));
+  const bucketSize = bucketDays * TREND_DAY_MS;
+  const labels = [];
+  const dateLabels = [];
+  const dataPoints = Array(Math.ceil(days / bucketDays)).fill(0);
+  for (let from = start; from <= end; from += bucketSize) {
+    const to = Math.min(from + bucketSize - TREND_DAY_MS, end);
+    labels.push(preset === 'month' ? new Date(from).getUTCDate() : TREND_BUCKET_LABEL.format(from));
+    dateLabels.push(formatTrendDates(from, to));
+  }
+
+  const firstDate = trendISO(start);
+  const lastDate = trendISO(end);
+  for (const tx of transactions) {
+    if (tx.type !== 'expense' || tx.date < firstDate || tx.date > lastDate) continue;
+    const index = Math.floor((trendDay(tx.date) - start) / bucketSize);
+    if (index >= 0 && index < dataPoints.length) dataPoints[index] += Number(tx.amount);
+  }
+  return { labels, dateLabels, dataPoints, bucketDays };
+}
+
+function currentSpendingTarget() {
+  if (state.chartRange === 'custom' && state.customTrendRange) {
+    const range = customTrendKey(state.customTrendRange);
+    return { range, label: 'Custom target', target: state.customSpendingTargets[range] ?? null };
+  }
+  const range = state.chartRange === 'week' ? 'week' : 'month';
+  const { preference, label } = SPENDING_TARGETS[range];
+  return { range, preference, label, target: state[preference] };
+}
+
+function renderSpendingTarget() {
+  const input = document.getElementById('spendingTargetAmount');
+  if (!input) return;
+
+  const { range, label, target } = currentSpendingTarget();
+  const draft = spendingTargetDrafts.get(range);
+  const message = spendingTargetMessages.get(range);
+  const currency = draft?.currency ?? state.currency;
+  const displayAmount = currency === 'LBP' ? target * LBP_RATE : target;
+  const savedInput = target === null ? '' : displayAmount.toLocaleString('en-US', {
+    useGrouping: false,
+    maximumFractionDigits: currency === 'LBP' ? 0 : 2
+  });
+  const value = draft?.text ?? savedInput;
+  if (input.value !== value) input.value = value;
+  document.getElementById('spendingTargetLabel').textContent = label;
+  document.getElementById('spendingTargetCurrency').textContent = currency;
+
+  const feedback = document.getElementById('spendingTargetFeedback');
+  const feedbackText = message?.text ?? '';
+  if (feedback.textContent !== feedbackText) feedback.textContent = feedbackText;
+  feedback.dataset.error = String(Boolean(message?.invalid));
+  if (message?.invalid) input.setAttribute('aria-invalid', 'true');
+  else input.removeAttribute('aria-invalid');
+
+  const pending = pendingSpendingTargets.has(range);
+  document.getElementById('spendingTargetSave').disabled = pending;
+  const remove = document.getElementById('spendingTargetRemove');
+  remove.disabled = pending;
+  remove.hidden = target === null;
+
+  document.getElementById('spendingTargetActual').textContent = `${formatMoney(spendingTrendTotal)} spent`;
+  const group = document.getElementById('spendingTargetProgressGroup');
+  group.hidden = target === null;
+  if (group.hidden) return;
+
+  const displayUnit = state.currency === 'LBP' ? 1 / LBP_RATE : 0.01;
+  const difference = spendingTrendTotal - target;
+  const overTarget = difference >= displayUnit / 2;
+  const remaining = overTarget
+    ? `${formatMoney(difference)} over target`
+    : `${formatMoney(Math.max(0, -difference))} remaining`;
+  const percent = Math.round((spendingTrendTotal / target) * 100);
+  group.dataset.overTarget = String(overTarget);
+  const summary = document.getElementById('spendingTargetSummary');
+  const summaryText = `${formatMoney(target)} target · ${remaining}`;
+  if (summary.textContent !== summaryText) summary.textContent = summaryText;
+  document.getElementById('spendingTargetProgress').value = Math.min(percent, 100);
+}
+
+async function updateSpendingTarget(remove = false) {
+  const { range, preference, target } = currentSpendingTarget();
+  if (pendingSpendingTargets.has(range)) return;
+
+  const input = document.getElementById('spendingTargetAmount');
+  const draft = spendingTargetDrafts.get(range);
+  let amount = null;
+  if (!remove) {
+    if (!draft && target !== null) return;
+    const currency = draft?.currency ?? state.currency;
+    const text = input.value.trim();
+    const validAmount = currency === 'LBP'
+      ? /^(?:\d+|\d{1,3}(?:,\d{3})+)$/
+      : /^(?:(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{0,2})?|\.\d{1,2})$/;
+    const entered = validAmount.test(text) ? Number(text.replaceAll(',', '')) : NaN;
+    amount = currency === 'LBP' ? entered / LBP_RATE : entered;
+    if (!supportedAmount(amount) || amount <= 0) {
+      const instruction = currency === 'LBP'
+        ? 'Enter a positive amount in whole LBP.'
+        : 'Enter a positive USD amount with up to two decimal places.';
+      spendingTargetMessages.set(range, { text: instruction, invalid: true });
+      renderSpendingTarget();
+      input.focus();
+      return;
+    }
+  }
+
+  pendingSpendingTargets.add(range);
+  spendingTargetMessages.delete(range);
+  renderSpendingTarget();
+  const saved = await saveSettings(preference ? { [preference]: amount } : preferences => {
+    const customSpendingTargets = { ...preferences.customSpendingTargets };
+    if (remove) delete customSpendingTargets[range];
+    else customSpendingTargets[range] = amount;
+    return { customSpendingTargets };
+  });
+  pendingSpendingTargets.delete(range);
+  if (saved && spendingTargetDrafts.get(range) === draft) {
+    spendingTargetDrafts.delete(range);
+    spendingTargetMessages.set(range, { text: remove ? 'Target removed.' : 'Target saved.' });
+  }
+  renderSpendingTarget();
+}
+
+function setupTrendRangeControls() {
+  const editor = document.getElementById('trend-range-editor');
+  const buttons = document.querySelectorAll('.seg-btn[data-chart]');
+  const customButton = Array.from(buttons).find(button => button.dataset.chart === 'custom');
+  const mode = document.getElementById('trend-range-mode');
+  const count = document.getElementById('trend-range-count');
+  const unit = document.getElementById('trend-range-unit');
+  const start = document.getElementById('trend-range-start');
+  const end = document.getElementById('trend-range-end');
+  const error = document.getElementById('trend-range-error');
+  const rolling = document.getElementById('trend-range-rolling');
+  const exact = document.getElementById('trend-range-exact');
+
+  function showError(message) {
+    error.textContent = message;
+    error.hidden = !message;
+  }
+
+  function showMode() {
+    exact.hidden = mode.value !== 'exact';
+    rolling.hidden = mode.value === 'exact';
+    showError('');
+  }
+
+  function toggleEditor(open) {
+    if (!editor) return;
+    editor.hidden = !open;
+    customButton.setAttribute('aria-expanded', String(open));
+    if (!open) return;
+    const today = getTodayISO();
+    const saved = state.customTrendRange;
+    mode.value = saved?.unit === 'dates' ? 'exact' : 'rolling';
+    count.value = saved?.count ?? 10;
+    unit.value = saved?.unit === 'months' ? 'months' : 'days';
+    start.value = saved?.start ?? today;
+    end.value = saved?.end ?? today;
+    showMode();
+    mode.focus();
+  }
+
+  buttons.forEach(button => {
+    button.addEventListener('click', () => {
+      haptic();
+      const chartRange = button.dataset.chart;
+      if (chartRange === 'custom') {
+        toggleEditor(editor.hidden);
+        return;
+      }
+      toggleEditor(false);
+      if (chartRange !== state.chartRange) return saveSettings({ chartRange });
+    });
+  });
+
+  mode?.addEventListener('change', showMode);
+  editor?.addEventListener('input', () => showError(''));
+  editor?.addEventListener('submit', event => {
+    event.preventDefault();
+    const isExact = mode.value === 'exact';
+    const range = readCustomTrendRange(isExact
+      ? { unit: 'dates', start: start.value, end: end.value }
+      : { unit: unit.value, count: Number(count.value) });
+    if (!range || spendingTrendBounds('custom', range, getTodayISO()).start < FIRST_TREND_DAY) {
+      const message = isExact
+        ? 'Enter both dates with the start on or before the end.'
+        : 'Enter a positive whole number that fits in the calendar.';
+      showError(message);
+      (isExact && validRecordDate(start.value) ? end : isExact ? start : count).focus();
+      return;
+    }
+    toggleEditor(false);
+    customButton.focus();
+    return saveSettings({ chartRange: 'custom', customTrendRange: range });
+  });
+  document.getElementById('trend-range-cancel')?.addEventListener('click', () => {
+    toggleEditor(false);
+    customButton.focus();
+  });
+}
+
 // Chart 1: Daily Spending Trend
 function renderDailyChart() {
+  const today = getTodayISO();
+  const bounds = spendingTrendBounds(state.chartRange, state.customTrendRange, today);
+  if (bounds.start < FIRST_TREND_DAY) bounds.start = FIRST_TREND_DAY;
+  const { labels, dateLabels, dataPoints, bucketDays } = spendingTrendData(bounds, state.transactions, state.chartRange);
   const subtitle = document.getElementById('dailyTrendSubtitle');
-  if (subtitle) subtitle.textContent = state.chartRange === 'week' ? 'Daily expenses over the last 14 days' : 'Daily expenses this month';
+  if (subtitle) {
+    subtitle.textContent = { week: 'Daily expenses over the last 14 days', month: 'Daily expenses this month' }[state.chartRange] ?? '';
+  }
+  const summary = document.getElementById('trend-range-summary');
+  if (summary && state.chartRange === 'custom') {
+    const { start, end } = bounds;
+    const granularity = bucketDays === 1 ? 'Daily totals' : `${bucketDays}-day totals`;
+    const range = state.customTrendRange;
+    const period = range?.count ? `Last ${range.count} ${range.count === 1 ? range.unit.slice(0, -1) : range.unit} · ` : '';
+    summary.textContent = `${period}${formatTrendDates(start, end)} · ${granularity}`;
+  }
+  if (summary) summary.hidden = state.chartRange !== 'custom';
+  document.querySelectorAll('.seg-btn[data-chart]').forEach(button => {
+    const active = button.dataset.chart === state.chartRange;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+
+  spendingTrendTotal = dataPoints.reduce((total, amount) => total + amount, 0);
+  renderSpendingTarget();
   const canvas = document.getElementById('dailySpendingChart');
   if (!canvas || typeof Chart !== 'function') return;
   const ctx = canvas.getContext('2d');
-
-  const labels = [];
-  const dataPoints = [];
-  const now = new Date();
-  const totals = new Map();
-  for (const tx of state.transactions) {
-    if (tx.type === 'expense') totals.set(tx.date, (totals.get(tx.date) || 0) + Number(tx.amount));
-  }
-
-  if (state.chartRange === 'week') {
-    for (let i = 13; i >= 0; i--) {
-      const d = new Date(now);
-      d.setDate(d.getDate() - i);
-      labels.push(d.toLocaleDateString('en-US', { month: 'numeric', day: 'numeric' }));
-      dataPoints.push(totals.get(getTodayISO(d)) || 0);
-    }
-  } else {
-    const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-    for (let day = 1; day <= daysInMonth; day++) {
-      const d = new Date(now.getFullYear(), now.getMonth(), day);
-      labels.push(day);
-      dataPoints.push(totals.get(getTodayISO(d)) || 0);
-    }
-  }
 
   if (dailyChart) dailyChart.destroy();
 
@@ -633,9 +1036,9 @@ function renderDailyChart() {
       labels: labels,
       datasets: [{
         data: dataPoints,
-        backgroundColor: '#82b4ff',
+        backgroundColor: '#a69cff',
         borderRadius: 4,
-        barThickness: state.chartRange === 'week' ? 12 : 6
+        barThickness: state.chartRange === 'month' ? 6 : state.chartRange === 'week' ? 12 : 16
       }]
     },
     options: {
@@ -650,6 +1053,7 @@ function renderDailyChart() {
           borderColor: 'rgba(255, 255, 255, 0.1)',
           borderWidth: 0.5,
           callbacks: {
+            title: items => dateLabels[items[0].dataIndex],
             label: (c) => `Spent: ${formatMoney(c.raw)}`
           }
         }
@@ -684,7 +1088,7 @@ function renderCategoryDonut() {
       labels: active.length ? active.map(i => i[0]) : ['No Data'],
       datasets: [{
         data: active.length ? active.map(i => i[1].total) : [1],
-        backgroundColor: active.length ? active.map(i => i[1].color) : ['#383838'],
+        backgroundColor: active.length ? active.map(i => i[1].color) : ['#2c3a5f'],
         borderWidth: 0
       }]
     },
@@ -718,12 +1122,12 @@ function renderCategoryDonut() {
     return `
       <div class="cat-row">
         <div class="cat-row-left">
-          <span class="cat-color-dot" style="background: ${item.color};"></span>
+          <span class="cat-color-dot" style="background: ${item.color};" aria-hidden="true"></span>
           <span>${escapeHTML(name)}</span>
         </div>
-        <div style="display: flex; gap: 0.5rem; font-weight: 600;">
+        <div class="cat-row-values">
           <span>${formatMoney(item.total)}</span>
-          <span style="color: #a6a6a6;">${pct}%</span>
+          <span class="cat-row-share">${pct}%</span>
         </div>
       </div>
     `;
@@ -741,7 +1145,7 @@ function renderTodayList() {
   if (todayTxs.length === 0) {
     container.innerHTML = `
       <div class="overview-empty-message">
-        No transactions logged today yet.
+        Nothing logged today. Add an expense or income to get started.
       </div>
     `;
     return;
@@ -791,10 +1195,7 @@ function showOlderHistory() {
   historyLimit += historyPageSize;
   renderDailyGroupedList(firstOlderIndex);
   const firstOlderRow = document.getElementById('dailyGroupedContainer')?.querySelectorAll('.ios-list-row')[firstOlderIndex];
-  if (firstOlderRow) {
-    firstOlderRow.tabIndex = -1;
-    firstOlderRow.focus();
-  }
+  firstOlderRow?.focus();
 }
 
 function renderHistoryControls(period, transactions) {
@@ -865,7 +1266,7 @@ function renderDailyGroupedList(firstVisibleIndex = 0) {
         : allTime ? 'No transactions recorded' : 'No transactions this month';
       emptyState.querySelector('p').textContent = hasRecords
         ? 'Try another search or filter.'
-        : allTime ? 'Use the + button to add a transaction.' : 'Choose another period or use the + button to add a transaction.';
+        : allTime ? 'Add an expense or income to get started.' : 'Choose another month or add a transaction.';
     }
     if (window.lucide) lucide.createIcons();
     return;
@@ -950,35 +1351,33 @@ function renderDailyGroupedList(firstVisibleIndex = 0) {
 
 function renderTxRowHTML(tx) {
   const isExp = tx.type === 'expense';
-  const catObj = CATEGORIES.find(c => c.name === tx.category || c.id === tx.category) || { icon: 'layers', color: '#a6a6a6' };
+  const catObj = isExp ? findCategory(tx.category || 'Other') || UNKNOWN_CATEGORY : INCOME_CATEGORY;
   const id = escapeHTML(tx.id);
-  const category = escapeHTML(catObj.name || tx.category || 'Other');
+  const category = catObj.name || tx.category || (isExp ? 'Other' : 'Income');
+  const title = tx.note?.trim() || category;
   const mainDisplay = formatMoney(tx.amount);
   const subDisplay = `≈ ${formatMoney(tx.amount, state.currency === 'LBP' ? 'USD' : 'LBP')}`;
+  const payment = tx.paymentMethod || 'Cash';
+  const metadata = title === category ? payment : `${category} · ${payment}`;
 
   return `
-    <div class="ios-list-row" data-id="${id}">
-      <div class="row-left" data-action="edit" data-id="${id}" title="Tap to edit date, category, or amount">
-        <div class="row-icon-circle" style="color: ${catObj.color};">
+    <button type="button" class="ios-list-row" data-action="edit" data-id="${id}" aria-label="${escapeHTML(`Edit ${isExp ? 'expense' : 'income'}: ${title}, ${mainDisplay}`)}">
+      <span class="row-left">
+        <span class="row-icon-circle category-icon" style="--category-color: ${catObj.color};" aria-hidden="true">
           <i data-lucide="${catObj.icon}"></i>
-        </div>
-        <div class="row-text">
-          <span class="row-title">${tx.note ? escapeHTML(tx.note) : category}</span>
-          <span class="row-meta"><strong class="row-cat-badge">${category}</strong> • ${escapeHTML(tx.paymentMethod || 'Cash')} • <span style="color: var(--ios-text-tertiary);">${subDisplay}</span></span>
-        </div>
-      </div>
-      <div class="row-right">
-        <span class="row-amount ${isExp ? 'expense' : 'income'}">
-          ${isExp ? '-' : '+'}${mainDisplay}
         </span>
-        <button class="row-edit-btn" data-action="edit" data-id="${id}" title="Edit Log" aria-label="Edit transaction">
-          <i data-lucide="pencil"></i>
-        </button>
-        <button class="row-delete-btn" data-action="delete" data-id="${id}" title="Delete" aria-label="Delete transaction">
-          <i data-lucide="trash-2"></i>
-        </button>
-      </div>
-    </div>
+        <span class="row-text">
+          <span class="row-title">${escapeHTML(title)}</span>
+          <span class="row-meta">${escapeHTML(metadata)}</span>
+        </span>
+      </span>
+      <span class="row-right">
+        <span class="row-amount ${isExp ? 'expense' : 'income'}">
+          ${isExp ? '−' : '+'}${mainDisplay}
+        </span>
+        <span class="row-meta row-conversion">${subDisplay}</span>
+      </span>
+    </button>
   `;
 }
 
@@ -1040,10 +1439,11 @@ function getCategoryTotals() {
   for (const tx of state.transactions) {
     if (tx.type !== 'expense') continue;
     const name = tx.category || 'Other';
-    const category = CATEGORIES.find(c => c.id === name || c.name === name);
+    const category = findCategory(name);
     const label = category?.name || name;
     if (!totals.has(label)) {
-      totals.set(label, { total: 0, count: 0, icon: category?.icon || 'layers', color: category?.color || '#a6a6a6' });
+      const { icon, color } = category || UNKNOWN_CATEGORY;
+      totals.set(label, { total: 0, count: 0, icon, color });
     }
     const subtotal = totals.get(label);
     subtotal.total += Number(tx.amount) || 0;
@@ -1069,7 +1469,7 @@ function renderAnalyticsView() {
   list.innerHTML = sorted.map(([name, item]) => `
     <div class="ios-list-row">
       <div class="row-left">
-        <div class="row-icon-circle" style="color: ${item.color};"><i data-lucide="${item.icon}"></i></div>
+        <div class="row-icon-circle category-icon" style="--category-color: ${item.color};" aria-hidden="true"><i data-lucide="${item.icon}"></i></div>
         <div class="row-text">
           <span class="row-title">${escapeHTML(name)}</span>
           <span class="row-meta">${item.count} transaction${item.count === 1 ? '' : 's'}</span>
@@ -1105,7 +1505,7 @@ function renderDayOfWeekChart() {
       labels: days,
       datasets: [{
         data: totals,
-        backgroundColor: '#bad4ff',
+        backgroundColor: '#83b8ff',
         borderRadius: 4,
         barThickness: 16
       }]
@@ -1149,7 +1549,7 @@ function renderPaymentMethodChart() {
 
   const labels = Object.keys(methods).filter(k => methods[k] > 0);
   const data = labels.map(k => methods[k]);
-  const colors = ['#82b4ff', '#bad4ff', '#dedede', '#777777'];
+  const colors = ['#a7b3ff', '#82cce7', '#f7b699', '#d3aafa'];
 
   if (paymentChart) paymentChart.destroy();
 
@@ -1159,7 +1559,7 @@ function renderPaymentMethodChart() {
       labels: labels.length ? labels : ['No Data'],
       datasets: [{
         data: data.length ? data : [1],
-        backgroundColor: data.length ? data.map((_, index) => colors[index % colors.length]) : ['#383838'],
+        backgroundColor: data.length ? data.map((_, index) => colors[index % colors.length]) : ['#2c3a5f'],
         borderWidth: 0
       }]
     },
@@ -1186,13 +1586,15 @@ function updateCategoryChips() {
   if (!container) return;
 
   const currentSelected = document.getElementById('sheetSelectedCategory')?.value || CATEGORIES[0].name;
-  const canonical = CATEGORIES.find(cat => cat.id === currentSelected || cat.name === currentSelected);
+  const canonical = findCategory(currentSelected);
   const selectedName = canonical?.name || currentSelected;
-  const choices = canonical ? CATEGORIES : [...CATEGORIES, { name: selectedName, icon: 'layers' }];
+  const choices = canonical ? CATEGORIES : [...CATEGORIES, { ...UNKNOWN_CATEGORY, name: selectedName }];
+  const summary = document.getElementById('sheetCategorySummary');
+  if (summary) summary.textContent = selectedName;
 
   container.innerHTML = choices.map((cat) => `
-    <button type="button" class="category-chip ${cat.name === selectedName ? 'selected' : ''}" data-cat="${escapeHTML(cat.name)}" aria-pressed="${cat.name === selectedName}">
-      <i data-lucide="${cat.icon}"></i>
+    <button type="button" class="category-chip ${cat.name === selectedName ? 'selected' : ''}" data-cat="${escapeHTML(cat.name)}" aria-pressed="${cat.name === selectedName}" style="--category-color: ${cat.color};">
+      <i data-lucide="${cat.icon}" aria-hidden="true"></i>
       <span>${escapeHTML(cat.name)}</span>
     </button>
   `).join('');
@@ -1211,6 +1613,12 @@ function updateCategoryChips() {
       });
       const input = document.getElementById('sheetSelectedCategory');
       if (input) input.value = chip.dataset.cat;
+      const details = document.getElementById('sheetCategorySection');
+      if (details) details.open = false;
+      if (summary) {
+        summary.textContent = chip.dataset.cat;
+        summary.parentElement?.focus();
+      }
       haptic();
     });
     container._hasClickAttached = true;
@@ -1236,18 +1644,7 @@ function setupEventListeners() {
     });
   });
 
-  // Chart range segmented buttons
-  document.querySelectorAll('.seg-btn[data-chart]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      document.querySelectorAll('.seg-btn[data-chart]').forEach(b => {
-        b.classList.toggle('active', b === btn);
-        b.setAttribute('aria-pressed', String(b === btn));
-      });
-      state.chartRange = btn.dataset.chart;
-      renderDailyChart();
-      haptic();
-    });
-  });
+  setupTrendRangeControls();
 
   // Currency select
   document.getElementById('currencySelect')?.addEventListener('change', async (e) => {
@@ -1255,6 +1652,19 @@ function setupEventListeners() {
     await saveSettings({ currency: e.target.value });
     haptic();
   });
+
+  document.getElementById('spendingTargetAmount')?.addEventListener('input', (event) => {
+    const { range } = currentSpendingTarget();
+    const currency = spendingTargetDrafts.get(range)?.currency ?? state.currency;
+    spendingTargetDrafts.set(range, { text: event.target.value, currency });
+    spendingTargetMessages.delete(range);
+    renderSpendingTarget();
+  });
+  document.getElementById('spendingTargetForm')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    return updateSpendingTarget();
+  });
+  document.getElementById('spendingTargetRemove')?.addEventListener('click', () => updateSpendingTarget(true));
 
   document.getElementById('btnShowOlderFunds')?.addEventListener('click', () => {
     const firstOlderIndex = fundsHistoryLimit;
@@ -1274,7 +1684,7 @@ function setupEventListeners() {
   document.getElementById('btnCloseSheet')?.addEventListener('click', closeSheet);
   document.getElementById('btnDeleteFromSheet')?.addEventListener('click', async () => {
     const id = document.getElementById('sheetEditingTxId')?.value;
-    if (!id) return;
+    if (!id || pendingVaultActions.has('sheet')) return;
     if (confirm('Delete this transaction?') && await deleteTransaction(id)) closeSheet();
   });
 
@@ -1335,8 +1745,12 @@ function setupEventListeners() {
     } else if (tag.includes('Subscription')) {
       selectCategoryChip('Bills & Utilities');
     }
+    document.getElementById('sheetQuickTags').open = false;
+    noteInput?.focus();
     haptic();
   });
+  document.getElementById('sheetDate')?.addEventListener('change', updateSheetDetailsSummary);
+  document.getElementById('sheetPaymentMethod')?.addEventListener('change', updateSheetDetailsSummary);
 
   // Currency Toggle in Transaction Sheet
   const btnCurrUSD = document.getElementById('btnSheetCurrUSD');
@@ -1443,14 +1857,14 @@ function setupEventListeners() {
     document.getElementById('btnOpenReminderSettings')?.focus();
   });
 
-  document.getElementById('btnSendTestNotification')?.addEventListener('click', () => {
-    void sendTestNotification(0);
+  document.getElementById('btnDismissInAppReminder')?.addEventListener('click', () => {
+    document.getElementById('reminderInApp').hidden = true;
+    document.getElementById('btnOpenReminderSettings')?.focus();
   });
+  document.getElementById('reminderTimeInput')?.addEventListener('input', updateReminderAlarmTimes);
+  document.getElementById('reminderTime2Input')?.addEventListener('input', updateReminderAlarmTimes);
 
-  document.getElementById('btnSendTestNotification2')?.addEventListener('click', () => {
-    void sendTestNotification(1);
-  });
-
+  document.getElementById('btnSendTestNotification')?.addEventListener('click', sendTestNotification);
   document.getElementById('btnSaveReminderSettings')?.addEventListener('click', saveReminderSettings);
 
   // Settings Modal
@@ -1470,32 +1884,9 @@ function setupEventListeners() {
     e.target.value = state.dailyBudget;
   });
 
-  // Transaction action delegation (Edit & Delete)
-  document.addEventListener('click', async (e) => {
-    const delBtn = e.target.closest('[data-action="delete"]');
-    if (delBtn) {
-      e.stopPropagation();
-      const id = delBtn.dataset.id;
-      if (id && confirm('Delete this transaction?')) {
-        await deleteTransaction(id);
-      }
-      return;
-    }
-
-    const editBtn = e.target.closest('[data-action="edit"]');
-    if (editBtn) {
-      const id = editBtn.dataset.id;
-      if (id) {
-        openEditTx(id);
-      }
-      return;
-    }
-
-    const listRow = e.target.closest('.ios-list-row');
-    if (listRow && !e.target.closest('button')) {
-      const id = listRow.dataset.id;
-      if (id) openEditTx(id);
-    }
+  document.addEventListener('click', (e) => {
+    const row = e.target.closest('button.ios-list-row[data-action="edit"]');
+    if (row) openEditTx(row.dataset.id);
   });
 
   // Export JSON & CSV
@@ -1813,22 +2204,40 @@ function setSheetTxType(type) {
   const catSection = document.getElementById('sheetCategorySection');
   const typeInput = document.getElementById('sheetTxType');
   const title = document.getElementById('sheetModalTitle');
-  if (title) title.textContent = transactionBeingEdited ? 'Edit transaction' : `Log ${type === 'income' ? 'income' : 'expense'}`;
-  expenseBtn?.setAttribute('aria-pressed', String(type !== 'income'));
-  incomeBtn?.setAttribute('aria-pressed', String(type === 'income'));
-
-  if (type === 'income') {
-    expenseBtn?.classList.remove('active');
-    incomeBtn?.classList.add('active');
-    if (catSection) catSection.style.display = 'none';
-    if (typeInput) typeInput.value = 'income';
-  } else {
-    incomeBtn?.classList.remove('active');
-    expenseBtn?.classList.add('active');
-    if (catSection) catSection.style.display = 'flex';
-    if (typeInput) typeInput.value = 'expense';
+  const save = document.getElementById('btnSaveTransaction');
+  const note = document.getElementById('sheetNote');
+  const tags = document.getElementById('sheetQuickTags');
+  const isIncome = type === 'income';
+  const label = isIncome ? 'income' : 'expense';
+  if (title) title.textContent = transactionBeingEdited ? `Edit ${label}` : `Add ${label}`;
+  if (save) save.textContent = transactionBeingEdited ? 'Save changes' : `Save ${label}`;
+  if (note) note.placeholder = isIncome ? 'e.g., Paycheck' : 'e.g., Lunch';
+  expenseBtn?.setAttribute('aria-pressed', String(!isIncome));
+  incomeBtn?.setAttribute('aria-pressed', String(isIncome));
+  expenseBtn?.classList.toggle('active', !isIncome);
+  incomeBtn?.classList.toggle('active', isIncome);
+  if (catSection) {
+    catSection.hidden = isIncome;
+    if (isIncome) catSection.open = false;
+  }
+  if (typeInput) typeInput.value = label;
+  if (tags) {
+    tags.hidden = isIncome || Boolean(transactionBeingEdited);
+    if (tags.hidden) tags.open = false;
   }
   haptic();
+}
+
+function updateSheetDetailsSummary() {
+  const summary = document.getElementById('sheetDetailsSummary');
+  if (!summary) return;
+  const today = getTodayISO();
+  const date = document.getElementById('sheetDate')?.value || today;
+  const day = date === today || !validRecordDate(date) ? 'Today'
+    : historyDayFormats.all.format(new Date(date + 'T00:00:00Z'));
+  const payment = document.getElementById('sheetPaymentMethod')?.value || 'Cash';
+  summary.textContent = `${day} · ${payment}`;
+  summary.parentElement?.setAttribute('aria-label', `Date and payment: ${day}, ${payment}`);
 }
 
 function setSheetCurrency(currency) {
@@ -1874,25 +2283,18 @@ function openSheet() {
   rememberTransactionBeingEdited(undefined);
   resetSheetForm();
 
-  const idInput = document.getElementById('sheetEditingTxId');
-  const modeBadge = document.getElementById('sheetModeBadge');
-  const saveBtn = document.getElementById('btnSaveTransaction');
   const deleteBtn = document.getElementById('btnDeleteFromSheet');
-
-  if (idInput) idInput.value = '';
-  if (modeBadge) modeBadge.style.display = 'none';
-  if (saveBtn) saveBtn.textContent = 'Save';
   if (deleteBtn) deleteBtn.style.display = 'none';
 
   setSheetTxType('expense');
 
-  setSheetCurrency('USD');
+  setSheetCurrency(state.currency === 'LBP' ? 'LBP_K' : 'USD');
 
   selectCategoryChip('Food & Dining');
   const dateInput = document.getElementById('sheetDate');
   if (dateInput) dateInput.value = getTodayISO();
 
-  updateSheetConversionHint();
+  updateSheetDetailsSummary();
 
   openModal('txSheetModal', 'sheetAmount');
   haptic();
@@ -1905,8 +2307,6 @@ function openEditTx(id) {
   rememberTransactionBeingEdited(tx);
 
   const idInput = document.getElementById('sheetEditingTxId');
-  const modeBadge = document.getElementById('sheetModeBadge');
-  const saveBtn = document.getElementById('btnSaveTransaction');
   const deleteBtn = document.getElementById('btnDeleteFromSheet');
   const amtInput = document.getElementById('sheetAmount');
   const noteInput = document.getElementById('sheetNote');
@@ -1914,8 +2314,6 @@ function openEditTx(id) {
   const paymentSelect = document.getElementById('sheetPaymentMethod');
 
   if (idInput) idInput.value = tx.id;
-  if (modeBadge) modeBadge.style.display = 'inline-block';
-  if (saveBtn) saveBtn.textContent = 'Update Log';
   if (deleteBtn) deleteBtn.style.display = 'block';
 
   setSheetTxType(tx.type || 'expense');
@@ -1925,7 +2323,7 @@ function openEditTx(id) {
   setSheetCurrency(isLbp ? 'LBP_K' : 'USD');
   selectCategoryChip(tx.category || 'Food & Dining');
 
-  if (noteInput) noteInput.value = tx.note || '';
+  if (noteInput) noteInput.value = tx.note === tx.category ? '' : tx.note || '';
   if (dateInput) dateInput.value = tx.date || getTodayISO();
   if (paymentSelect) {
     const method = tx.paymentMethod || 'Cash';
@@ -1936,6 +2334,7 @@ function openEditTx(id) {
     }
     paymentSelect.value = method;
   }
+  updateSheetDetailsSummary();
 
   openModal('txSheetModal', 'sheetAmount');
   haptic();
@@ -1956,6 +2355,12 @@ function resetSheetForm() {
   document.getElementById('sheetTxForm')?.reset();
   const idInput = document.getElementById('sheetEditingTxId');
   if (idInput) idInput.value = '';
+  const details = document.getElementById('sheetDetails');
+  if (details) details.open = false;
+  const categoryDetails = document.getElementById('sheetCategorySection');
+  if (categoryDetails) categoryDetails.open = false;
+  const tags = document.getElementById('sheetQuickTags');
+  if (tags) tags.open = false;
 }
 
 let modalOpener = null;
@@ -1979,8 +2384,13 @@ function closeModal(modal) {
   if (!modal?.classList.contains('open')) return;
   modal.classList.remove('open');
   document.querySelector('.ios-app-container')?.removeAttribute('inert');
-  if (modalOpener?.isConnected && modalOpener !== document.body) {
-    modalOpener.focus();
+  let opener = modalOpener;
+  if (opener && !opener.isConnected && opener.matches('button.ios-list-row[data-action="edit"]')) {
+    opener = [...document.querySelectorAll('button.ios-list-row[data-action="edit"]')]
+      .find(row => row.dataset.id === modalOpener.dataset.id && row.getClientRects().length > 0);
+  }
+  if (opener?.isConnected && opener !== document.body) {
+    opener.focus();
   } else {
     const nav = document.querySelector('.tab-item.active');
     nav?.focus();
@@ -2176,9 +2586,19 @@ function validateBackup(data) {
   const settings = data.settings ?? {};
   if (!Array.isArray(balances) || !isBackupObject(settings)) reject('The backup settings or funds history are invalid.');
 
+  const invalidTarget = Object.values(SPENDING_TARGETS).some(({ preference }) => {
+    const amount = settings[preference];
+    return amount != null && (!supportedAmount(amount) || amount <= 0);
+  });
+  const invalidCustomTargets = settings.customSpendingTargets !== undefined &&
+    (!isBackupObject(settings.customSpendingTargets) || Object.entries(settings.customSpendingTargets).some(entry => !validCustomTarget(entry)));
   if ((settings.currency !== undefined && !['USD', 'LBP', 'EUR', 'GBP', 'AED'].includes(settings.currency)) ||
       (settings.baseBalance !== undefined && !supportedAmount(settings.baseBalance)) ||
       (settings.dailyBudget !== undefined && (!supportedAmount(settings.dailyBudget) || settings.dailyBudget <= 0)) ||
+      invalidTarget || invalidCustomTargets ||
+      (settings.customTrendRange != null && !readCustomTrendRange(settings.customTrendRange)) ||
+      (settings.chartRange !== undefined && !['month', 'week', 'custom'].includes(settings.chartRange)) ||
+      (settings.chartRange === 'custom' && !readCustomTrendRange(settings.customTrendRange)) ||
       (settings.reminderEnabled !== undefined && typeof settings.reminderEnabled !== 'boolean') ||
       (settings.reminderTime !== undefined && !isBackupTime(settings.reminderTime)) ||
       (settings.reminderTime2 !== undefined && !isBackupTime(settings.reminderTime2))) {
@@ -2302,6 +2722,9 @@ async function init() {
     }
   }
   window.addEventListener('focus', refreshVault);
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) void refreshVault();
+  });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') void refreshVault();
   });

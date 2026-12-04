@@ -1,6 +1,6 @@
 const scope = new URL(self.registration.scope);
 const cachePrefix = `vault-app:${scope.href}:`;
-const cacheVersion = 'e97338311c2bf9f6';
+const cacheVersion = 'c15cb782ff2aba6d';
 const cacheName = `${cachePrefix}${cacheVersion}`;
 const shell = new URL('index.html', scope).href;
 const assets = [

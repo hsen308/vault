@@ -24,6 +24,10 @@ Deploy a freshly built `dist/` whenever you make changes. The build hashes the a
 
 ## Reminders
 
-Vault checks your reminder times while the app is running. Enable browser notifications for system alerts where supported. Closing or suspending the app stops delivery.
+Open the bell in Vault to enable and save two daily reminders in your device’s local time. Vault checks while it’s visible, including when you return within 10 minutes of a reminder time. If system alerts are unavailable or blocked, Vault shows the reminder in the app.
+
+Use **Test notification** to request permission and check whether system alerts work. On iPhone or iPad, add Vault to the Home Screen and open it from its icon before testing.
+
+For reminders when Vault is closed or suspended, set two daily alarms in your phone’s Clock app at the times shown under **When Vault is closed**. [Apple’s iPhone alarm instructions](https://support.apple.com/en-us/118444) explain how to make an alarm repeat.
 
 Icon geometry comes from Lucide. See [the license notices](LICENSE-lucide.txt).

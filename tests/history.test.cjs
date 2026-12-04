@@ -43,7 +43,7 @@ function loadHistory() {
     getElementById: id => elements.get(id),
     querySelector: () => document.activeFilter
   };
-  const context = vm.createContext({ Date: LocalMidnight, document, window: { addEventListener() {} } });
+  const context = vm.createContext({ Date: LocalMidnight, document, navigator: {}, window: { addEventListener() {} } });
   vm.runInContext(source, context);
   const run = code => vm.runInContext(code, context);
   run(`
@@ -58,6 +58,41 @@ function loadHistory() {
   `);
   return { run, elements, emptyTitle, document };
 }
+
+test('renders a transaction as one edit button with a readable label and no inline delete', () => {
+  const { run } = loadHistory();
+  const row = run(`renderTxRowHTML({
+    id: 'legacy"record', type: 'expense', amount: 6,
+    note: 'Groceries', category: 'Groceries', paymentMethod: 'Card'
+  })`);
+  assert.equal((row.match(/<button\b/g) || []).length, 1);
+  assert.match(row, /<button[^>]+data-action="edit"[^>]+data-id="legacy&quot;record"/);
+  assert.match(row, /aria-label="Edit expense: Groceries, \$6\.00"/);
+  assert.doesNotMatch(row, /row-cat-badge|data-action="delete"/);
+});
+
+test('selecting a category updates its summary, closes the picker and returns focus', () => {
+  const { run, elements } = loadHistory();
+  const input = { value: 'Food & Dining' };
+  const summary = { parentElement: { focus() { summary.focused = true; } } };
+  const details = { open: true };
+  const chip = { dataset: { cat: 'Groceries' }, classList: { toggle() {} }, setAttribute() {} };
+  const picker = {
+    addEventListener(type, listener) { this.select = listener; },
+    querySelectorAll() { return [chip]; }
+  };
+  elements.set('sheetSelectedCategory', input);
+  elements.set('sheetCategorySummary', summary);
+  elements.set('sheetCategorySection', details);
+  elements.set('sheetCategoryPicker', picker);
+  run('updateCategoryChips()');
+  assert.equal(summary.textContent, 'Food & Dining');
+  picker.select({ target: { closest: () => chip } });
+  assert.equal(input.value, 'Groceries');
+  assert.equal(summary.textContent, 'Groceries');
+  assert.equal(details.open, false);
+  assert.equal(summary.focused, true);
+});
 
 test('defaults to the local month and composes search and type without affecting period totals', () => {
   const { run, elements, emptyTitle, document } = loadHistory();
@@ -108,7 +143,7 @@ test('steps through empty months and across years, with future and all-time acce
   assert.match(rows.innerHTML, /Dec 31, 2026/);
   assert.match(rows.innerHTML, /Undated legacy entry/);
   assert.match(rows.innerHTML, /data-action="edit" data-id="previous"/);
-  assert.match(rows.innerHTML, /data-action="delete" data-id="previous"/);
+  assert.match(rows.innerHTML, /data-action="edit" data-id="previous"/);
   assert.equal(elements.get('historyPrevious').disabled, true);
   assert.equal(elements.get('historyNext').disabled, true);
 });

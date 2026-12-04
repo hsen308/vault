@@ -32,7 +32,7 @@ function loadTracker() {
   }
   const context = vm.createContext({
     window: { addEventListener() {} },
-    document: { getElementById: id => dashboard.get(id) },
+    document: { getElementById: id => dashboard.get(id), querySelectorAll: () => [] },
     Date: LocalMidnight,
     Chart
   });

@@ -69,9 +69,9 @@ class Chart {
     for (let i = 0; i <= steps; i++) {
       if (!maximum && i > 0) break;
       const y = bottom - plotHeight * i / steps;
-      ctx.fillStyle = '#b9b9b9';
+      ctx.fillStyle = '#c3cce6';
       ctx.fillText(tickValues[i], left - 5, y);
-      ctx.fillStyle = '#373737';
+      ctx.fillStyle = '#344263';
       ctx.fillRect(left, y, plotWidth, 1);
     }
     ctx.textAlign = 'center';
@@ -84,7 +84,7 @@ class Chart {
       ctx.roundRect(x - barWidth / 2, bottom - barHeight, barWidth, barHeight, radius);
       ctx.fill();
       if (index % stride === 0) {
-        ctx.fillStyle = '#b9b9b9';
+        ctx.fillStyle = '#c3cce6';
         ctx.fillText(labels[index], x, height - 8, Math.max(gap, 25));
       }
     }
@@ -126,7 +126,7 @@ class Chart {
         ctx.fillStyle = series.backgroundColor[index];
         ctx.fillRect(legendX, legendY - 4, 8, 8);
         ctx.textAlign = 'left';
-        ctx.fillStyle = '#b9b9b9';
+        ctx.fillStyle = '#c3cce6';
         ctx.fillText(labels[index], legendX + 14, legendY, legendWidth - 15);
         if (point && point.x >= legendX && Math.abs(point.y - legendY) <= 8.5) hit = index;
       }
@@ -140,22 +140,24 @@ class Chart {
     const { labels, datasets: [series] } = this.config.data;
     const tooltip = this.config.options.plugins.tooltip;
     if (tooltip.enabled === false) return;
-    const label = labels[index];
-    const body = tooltip.callbacks.label({ label, raw: series.data[index] });
-    const lines = this.config.type === 'bar' ? [label, body] : [body];
+    const item = { label: labels[index], raw: series.data[index], dataIndex: index };
+    const body = tooltip.callbacks.label(item);
+    const lines = this.config.type === 'bar'
+      ? [tooltip.callbacks.title?.([item]) ?? item.label, body]
+      : [body];
     const boxWidth = Math.min(width, Math.max(...lines.map(line => ctx.measureText(line).width)) + 16);
     const boxHeight = lines.length * 16 + 8;
     const x = Math.max(0, Math.min(this.hover.x + 8, width - boxWidth));
     const y = Math.max(0, Math.min(this.hover.y - boxHeight, height - boxHeight));
 
-    ctx.fillStyle = '#141414';
+    ctx.fillStyle = '#101832';
     ctx.beginPath();
     ctx.roundRect(x, y, boxWidth, boxHeight, 5);
     ctx.fill();
-    ctx.strokeStyle = '#757575';
+    ctx.strokeStyle = '#6575a7';
     ctx.lineWidth = 1;
     ctx.stroke();
-    ctx.fillStyle = '#f5f5f5';
+    ctx.fillStyle = '#f7f7ff';
     ctx.textAlign = 'left';
     lines.forEach((line, row) => ctx.fillText(line, x + 8, y + 12 + row * 16, boxWidth - 16));
   }
