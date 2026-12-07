@@ -1,0 +1,20 @@
+{
+  "name": "vault-reminders",
+  "main": "vault-reminders-worker.mjs",
+  "compatibility_date": "2026-12-07",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "triggers": {
+    "crons": [
+      "* * * * *"
+    ]
+  },
+  "d1_databases": [
+    {
+      "binding": "VAULT_DB",
+      "database_name": "vault-reminders",
+      "database_id": "4d0e55f2-690b-4606-8a27-9f97bfa66c01"
+    }
+  ]
+}
