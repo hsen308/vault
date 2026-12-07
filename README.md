@@ -4,7 +4,7 @@ Vault tracks spending, income, and available funds in your browser. Entries and 
 
 ## Run locally
 
-Use Node.js 20 or later. There are no npm dependencies to install.
+Use Node.js 20 or later. Run `npm ci` to install the Web Push dependency for the reminder backend.
 
 - `npm run dev` serves the source at `http://localhost:5173`.
 - `npm run serve` serves the source at `http://localhost:3000`.
@@ -24,10 +24,10 @@ Deploy a freshly built `dist/` whenever you make changes. The build hashes the a
 
 ## Reminders
 
-Open the bell in Vault to enable and save two daily reminders in your device’s local time. Vault checks while it’s visible, including when you return within 10 minutes of a reminder time. If system alerts are unavailable or blocked, Vault shows the reminder in the app.
+Open the bell, enable reminders, set two times, and save. On iPhone or iPad, install Vault on the Home Screen, open it from its icon, and allow notifications when prompted. **Test notification** checks display on the current device. To verify background delivery, save a reminder a few minutes ahead and close Vault.
 
-Use **Test notification** to request permission and check whether system alerts work. On iPhone or iPad, add Vault to the Home Screen and open it from its icon before testing.
+GitHub Pages hosts the app at `https://hsen308.github.io/vault/`. The separate Cloudflare Worker at `https://vault-reminders.husseinhmade308.workers.dev` checks for due reminders every minute. D1 stores only the device's push subscription, schedule, and delivery state. Transactions and balances live in the browser.
 
-For reminders when Vault is closed or suspended, set two daily alarms in your phone’s Clock app at the times shown under **When Vault is closed**. [Apple’s iPhone alarm instructions](https://support.apple.com/en-us/118444) explain how to make an alarm repeat.
+To maintain the backend, apply `vault-reminders-d1.sql` to the D1 database and deploy the Worker using `wrangler.jsonc`. Keep the existing database because it holds the subscriptions and their Web Push signing key. Check `/health` for the most recent scheduler run.
 
 Icon geometry comes from Lucide. See [the license notices](LICENSE-lucide.txt).

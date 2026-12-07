@@ -251,6 +251,7 @@ async function refreshVault() {
     await loadDataFromIndexedDB();
     renderAll();
     checkNotificationStatus();
+    void refreshBackgroundReminders();
   } catch (error) {
     console.error('Could not refresh Vault data:', error);
     updateStorageStatus('Could not refresh local storage. Reload Vault to retry.');
@@ -371,6 +372,7 @@ const REMINDER_WORKER_WAIT = 2_000;
 const REMINDER_DISPLAY_WAIT = 2_000;
 let reminderInterval = null;
 let reminderBannerDismissed = false;
+let savingReminderSettings = false;
 
 function isAppleMobileDevice() {
   return /iPhone|iPad|iPod/.test(navigator.userAgent || '') ||
@@ -381,6 +383,19 @@ function getNotificationPermission() {
   if (isAppleMobileDevice() && !navigator.standalone &&
       !window.matchMedia?.('(display-mode: standalone)').matches) return 'home-screen-required';
   return typeof Notification === 'undefined' ? 'unsupported' : Notification.permission;
+}
+
+function backgroundRemindersActive() {
+  return window.vaultBackgroundReminders?.supported() &&
+    getNotificationPermission() === 'granted' && window.vaultBackgroundReminders.active(state);
+}
+
+function refreshBackgroundReminders() {
+  if (savingReminderSettings) return;
+  const background = window.vaultBackgroundReminders;
+  if (!background) return;
+  return background.sync(state, getNotificationPermission(), getReminderWorker)
+    .catch(error => console.warn('Vault could not refresh background reminders:', error.message));
 }
 
 function checkNotificationStatus() {
@@ -561,7 +576,8 @@ async function deliverScheduledReminder(slot, index, now) {
 }
 
 async function checkAndTriggerScheduledReminders() {
-  if (!state.reminderEnabled || document.visibilityState !== 'visible') return;
+  if (!state.reminderEnabled || document.visibilityState !== 'visible' ||
+      savingReminderSettings || backgroundRemindersActive()) return;
   const now = new Date();
   await Promise.all(REMINDER_SLOTS.map(async (slot, index) => {
     if (!reminderIsDue(state[slot.key], now)) return;
@@ -589,7 +605,12 @@ function openReminderSettings() {
   document.getElementById('reminderTimeInput').value = state.reminderTime;
   document.getElementById('reminderTime2Input').value = state.reminderTime2;
   updateReminderAlarmTimes();
-  setReminderStatus(notificationPermissionMessage(getNotificationPermission()));
+  setReminderStatus(backgroundRemindersActive()
+    ? 'Background reminders are on for this device.'
+    : notificationPermissionMessage(getNotificationPermission()));
+  if (getNotificationPermission() !== 'home-screen-required') {
+    void window.vaultBackgroundReminders?.prepare();
+  }
   openModal('reminderModal', 'toggleReminder');
   haptic();
 }
@@ -606,13 +627,38 @@ async function saveReminderSettings() {
   }
 
   button.disabled = true;
+  savingReminderSettings = true;
+  const background = window.vaultBackgroundReminders;
   try {
-    if (await saveSettings({ reminderEnabled, reminderTime, reminderTime2 })) {
-      setReminderStatus(reminderEnabled ? 'Reminder settings saved. Vault will check these times while it’s open.' : 'Reminders turned off.');
-    } else {
+    let permission = background ? getNotificationPermission() : null;
+    const permissionRequest = reminderEnabled && background?.supported() && permission === 'default'
+      ? Notification.requestPermission().catch(() => 'default')
+      : null;
+    const settings = { reminderEnabled, reminderTime, reminderTime2 };
+    if (!(await saveSettings(settings))) {
       setReminderStatus('Vault could not save your reminder settings.');
+      return;
+    }
+
+    try {
+      if (permissionRequest) permission = await permissionRequest;
+      const status = await background?.sync(settings, permission, getReminderWorker, true);
+      if (status === 'active') {
+        setReminderStatus('Reminder settings saved. This device can receive them while Vault is closed.');
+      } else if (status === 'pending') {
+        setReminderStatus('Reminder times saved on this device. Background reminders are waiting to sync.');
+      } else {
+        setReminderStatus(reminderEnabled
+          ? 'Reminder settings saved. Vault will check these times while it’s open.'
+          : 'Reminders turned off.');
+      }
+    } catch (error) {
+      setReminderStatus(reminderEnabled
+        ? 'Reminder times saved on this device. Background reminders are waiting to sync.'
+        : 'Local reminders are off. Background reminders will turn off when Vault can sync.');
     }
   } finally {
+    savingReminderSettings = false;
     button.disabled = false;
   }
 }
@@ -2731,7 +2777,9 @@ async function init() {
   void checkStoragePersistence();
   registerPWA();
   setupEventListeners();
+  window.addEventListener('online', refreshBackgroundReminders);
   checkNotificationStatus();
+  void refreshBackgroundReminders();
   renderAll();
 }
 

@@ -16,6 +16,8 @@
 
   <script src="icons.js" defer></script>
   <script src="charts.js" defer></script>
+  <meta name="vault-reminder-api" content="https://vault-reminders.husseinhmade308.workers.dev/api/vault-reminders">
+  <script src="background-reminders.js" defer></script>
   <script src="app.js" defer></script>
 
   <link rel="stylesheet" href="styles.css">
@@ -604,7 +606,7 @@
 
       <div class="dialog-body">
         <p class="dialog-description">
-          Vault checks these times while it’s open. Times use your device’s local clock.
+          Set two reminders in your device’s local time. Save to enable background delivery where available.
         </p>
 
         <div class="dialog-row">
@@ -641,7 +643,7 @@
         <p class="dialog-description" id="reminderStatus" role="status"></p>
 
         <div class="reminder-closed-help">
-          <h4>When Vault is closed</h4>
+          <h4>If background reminders are unavailable</h4>
           <p>Set two alarms in your phone’s Clock app for <strong id="reminderAlarmTimes">13:00 and 20:30</strong>. Set each alarm to repeat every day.</p>
           <a href="https://support.apple.com/en-us/118444" target="_blank" rel="noopener noreferrer">iPhone alarm instructions</a>
         </div>

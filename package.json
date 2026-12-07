@@ -9,5 +9,8 @@
     "serve": "node scripts/serve.cjs source",
     "preview": "node scripts/serve.cjs dist",
     "test": "node --test"
+  },
+  "dependencies": {
+    "web-push": "3.6.7"
   }
 }

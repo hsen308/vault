@@ -1,10 +1,10 @@
 const scope = new URL(self.registration.scope);
 const cachePrefix = `vault-app:${scope.href}:`;
-const cacheVersion = 'c15cb782ff2aba6d';
+const cacheVersion = '07fac5743aea5f46';
 const cacheName = `${cachePrefix}${cacheVersion}`;
 const shell = new URL('index.html', scope).href;
 const assets = [
-  'index.html', 'styles.css', 'app.js', 'charts.js', 'icons.js',
+  'index.html', 'styles.css', 'app.js', 'background-reminders.js', 'charts.js', 'icons.js',
   'manifest.json', 'icon-192.png', 'icon-512.png', 'icon-192.svg', 'icon-512.svg',
   'LICENSE-lucide.txt'
 ].map(path => new URL(path, scope).href);
@@ -40,6 +40,20 @@ self.addEventListener('fetch', event => {
     const cache = await caches.open(cacheName);
     return (await cache.match(key)) || fetch(event.request);
   })());
+});
+
+self.addEventListener('push', event => {
+  let payload;
+  try {
+    payload = event.data?.json();
+  } catch {
+    payload = null;
+  }
+  event.waitUntil(self.registration.showNotification(payload?.title || 'Vault reminder', {
+    body: payload?.body || 'Remember to log today’s spending in Vault.',
+    tag: payload?.tag || 'vault-reminder',
+    icon: new URL('icon-192.png', scope).href,
+  }));
 });
 
 self.addEventListener('notificationclick', event => {
